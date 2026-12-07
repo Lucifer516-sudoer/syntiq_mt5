@@ -6,9 +6,10 @@ failure rules, UTC validation, raw payload conversion, and market-book cleanup.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from threading import Lock
 from typing import Any, TypeVar, cast
 
@@ -16,10 +17,15 @@ from pydantic import ValidationError
 
 from syntiq_mt5._internal.model import MT5Model
 from syntiq_mt5._internal.native import DEFAULT_ADAPTER
+from syntiq_mt5._internal.trading import (
+    TradeRequestError,
+    normalize_trade_request,
+    validate_request_finiteness,
+)
 from syntiq_mt5.account.models import AccountInfo
 from syntiq_mt5.adapter import MT5Adapter
 from syntiq_mt5.connection.models import LoginCredential
-from syntiq_mt5.enums import OrderType
+from syntiq_mt5.enums import OrderFilling, OrderType, TradeAction
 from syntiq_mt5.errors import (
     ErrorInfo,
     MT5CallError,
@@ -44,6 +50,8 @@ from syntiq_mt5.ticks.models import Tick
 
 ModelT = TypeVar("ModelT", bound=MT5Model)
 
+_DEFAULT_DEVIATION = 20
+
 
 class SyntiqMT5:
     """A managed, typed session over the process-global MT5 terminal.
@@ -67,18 +75,26 @@ class SyntiqMT5:
         credentials: LoginCredential | None = None,
         *,
         adapter: MT5Adapter | None = None,
+        server_offset: timedelta | None = None,
     ) -> None:
         """Create a session without connecting until ``initialize`` or entry.
 
         Args:
             credentials: Optional credentials used when entering the context.
             adapter: Alternate transport, typically a deterministic test fake.
+            server_offset: Optional broker server-clock offset from true UTC.
+                MT5 stores bar/tick timestamps in the broker's server wall
+                clock encoded as UTC (for example UTC+2 or UTC+3). Pass the
+                offset so true-UTC inputs are shifted to server time before
+                crossing the adapter seam. ``None`` (the default) preserves
+                the current pure-UTC behaviour exactly.
 
         """
         self._credentials = credentials
         self._adapter = adapter or DEFAULT_ADAPTER
         self._active = False
         self._owns_lease = False
+        self._server_offset = server_offset
         self._symbol_cache: dict[str, tuple[int, float]] = {}
         self._last_error = ErrorInfo(code=1, message="Success")
 
@@ -267,6 +283,67 @@ class SyntiqMT5:
         """Return the latest quote tick for ``symbol``."""
         return self._model("symbol_info_tick", SymbolTick, symbol)
 
+    def server_now(self) -> datetime:
+        """Return the current broker server time as a timezone-aware UTC datetime.
+
+        This is ``datetime.now(UTC)`` shifted by :attr:`server_offset`. When no
+        offset is configured it is exactly ``datetime.now(UTC)``. Use this to
+        compare the broker's server wall clock against true UTC without
+        introducing the 2-3 hour live-trading drift caused by treating
+        server-encoded timestamps as true UTC.
+
+        Returns:
+            Current server time expressed as an aware UTC datetime.
+        """
+        now = datetime.now(UTC)
+        if self._server_offset is not None:
+            return now + self._server_offset
+        return now
+
+    @classmethod
+    def detect_server_offset(
+        cls, symbol: str, tick: SymbolTick | datetime | int | None = None
+    ) -> timedelta | None:
+        """Derive the broker server-clock offset from a tick timestamp.
+
+        Compares the latest tick timestamp against ``datetime.now(UTC)`` and
+        rounds the difference to the nearest whole-hour or half-hour increment
+        (the standard broker offset grid), within a roughly ±5 minute
+        tolerance. Returns ``None`` when no tick is supplied or the offset does
+        not land on a clean increment.
+
+        Args:
+            symbol: Instrument name (accepted for signature compatibility; the
+                offset is derived from the supplied tick, not a live query).
+            tick: A :class:`SymbolTick`, aware datetime, or Unix-seconds int
+                carrying the latest tick time in broker server clock. When
+                ``None``, detection is not possible and ``None`` is returned.
+
+        Returns:
+            The detected offset as a :class:`timedelta`, or ``None`` when it
+            cannot be determined.
+        """
+        if tick is None:
+            return None
+        if isinstance(tick, SymbolTick):
+            tick_seconds: float = tick.time
+        elif isinstance(tick, datetime):
+            if tick.tzinfo is None or tick.utcoffset() is None:
+                raise ValueError("datetime values must be timezone-aware")
+            tick_seconds = tick.timestamp()
+        elif isinstance(tick, int):
+            tick_seconds = float(tick)
+        else:
+            raise TypeError(f"unsupported tick type: {type(tick)!r}")
+
+        now_seconds = datetime.now(UTC).timestamp()
+        diff = tick_seconds - now_seconds
+        half_hour = 1800.0
+        rounded = round(diff / half_hour) * half_hour
+        if abs(diff - rounded) <= 300.0:  # ~±5 minute tolerance
+            return timedelta(seconds=rounded)
+        return None
+
     def candles(
         self,
         symbol: str,
@@ -309,7 +386,11 @@ class SyntiqMT5:
         Args:
             symbol: Broker-defined instrument name.
             timeframe: One of the exported ``TIMEFRAME_*`` constants.
-            date_from: Timezone-aware upper boundary, normalized to UTC.
+            date_from: Timezone-aware upper boundary in true UTC. It is
+                normalized to UTC and then shifted to the broker server clock
+                (see :meth:`server_offset` / :attr:`server_offset`) before the
+                native call, so server-encoded timestamps line up with the
+                requested instant.
             count: Positive maximum number of candles moving into history.
 
         Raises:
@@ -318,7 +399,7 @@ class SyntiqMT5:
         if count <= 0:
             raise ValueError("count must be greater than zero")
         rows = self._rows(
-            "copy_rates_from", symbol, timeframe, self._utc(date_from), count
+            "copy_rates_from", symbol, timeframe, self._server_utc(date_from), count
         )
         return tuple(self._parse_model("copy_rates_from", Candle, row) for row in rows)
 
@@ -332,9 +413,11 @@ class SyntiqMT5:
         """Return candles whose open times fall in the inclusive UTC range.
 
         Both boundaries must be timezone-aware and ``date_from`` must not follow
-        ``date_to``. An empty tuple is a successful no-data response.
+        ``date_to``. They are normalized to UTC and then shifted to the broker
+        server clock (see :attr:`server_offset`) before the native call. An
+        empty tuple is a successful no-data response.
         """
-        start, end = self._range(date_from, date_to)
+        start, end = self._server_range(date_from, date_to)
         rows = self._rows("copy_rates_range", symbol, timeframe, start, end)
         return tuple(self._parse_model("copy_rates_range", Candle, row) for row in rows)
 
@@ -349,7 +432,9 @@ class SyntiqMT5:
 
         Args:
             symbol: Broker-defined instrument name.
-            date_from: Timezone-aware lower boundary, normalized to UTC.
+            date_from: Timezone-aware lower boundary in true UTC. It is
+                normalized to UTC and then shifted to the broker server clock
+                (see :attr:`server_offset`) before the native call.
             count: Positive maximum number of ticks.
             flags: One of ``COPY_TICKS_ALL``, ``COPY_TICKS_INFO``, or
                 ``COPY_TICKS_TRADE``.
@@ -359,7 +444,9 @@ class SyntiqMT5:
         """
         if count <= 0:
             raise ValueError("count must be greater than zero")
-        rows = self._rows("copy_ticks_from", symbol, self._utc(date_from), count, flags)
+        rows = self._rows(
+            "copy_ticks_from", symbol, self._server_utc(date_from), count, flags
+        )
         return tuple(self._parse_model("copy_ticks_from", Tick, row) for row in rows)
 
     def copy_ticks_range(
@@ -372,9 +459,11 @@ class SyntiqMT5:
         """Return ticks within the supplied timezone-aware date range.
 
         ``flags`` must be an exported ``COPY_TICKS_*`` value. Both boundaries
-        are normalized to UTC and an empty tuple is a valid response.
+        are normalized to UTC and then shifted to the broker server clock (see
+        :attr:`server_offset`) before the native call, and an empty tuple is a
+        valid response.
         """
-        start, end = self._range(date_from, date_to)
+        start, end = self._server_range(date_from, date_to)
         rows = self._rows("copy_ticks_range", symbol, start, end, flags)
         return tuple(self._parse_model("copy_ticks_range", Tick, row) for row in rows)
 
@@ -471,7 +560,12 @@ class SyntiqMT5:
         )
 
     def order_check(self, request: TradeRequest) -> TradeCheckResult:
-        """Validate a request and return projected account impact without sending."""
+        """Validate a request and return projected account impact without sending.
+
+        Runs the finiteness pre-flight guard on the request fields before
+        crossing the adapter seam; no ``symbol_info`` call is made here.
+        """
+        validate_request_finiteness(request)
         return self._model("order_check", TradeCheckResult, request.to_native())
 
     def order_send(self, request: TradeRequest) -> TradeResult:
@@ -479,8 +573,182 @@ class SyntiqMT5:
 
         A returned response can represent rejection or partial execution. Inspect
         ``retcode`` and ``is_successful``; transport failures raise ``MT5Error``.
+
+        Runs the finiteness pre-flight guard on the request fields before
+        crossing the adapter seam; no ``symbol_info`` call is made here.
         """
+        validate_request_finiteness(request)
         return self._model("order_send", TradeResult, request.to_native())
+
+    def _market_deal(
+        self,
+        order_type: OrderType,
+        symbol: str,
+        volume: float,
+        *,
+        sl: float | None = None,
+        tp: float | None = None,
+        magic: int = 0,
+        comment: str = "",
+        deviation: int = _DEFAULT_DEVIATION,
+        filling: OrderFilling | None = None,
+    ) -> TradeResult:
+        """Execute a market BUY or SELL and return :class:`TradeResult`.
+
+        The execution price is taken from ``symbol_info_tick`` (ask for BUY,
+        bid for SELL). ``sl``/``tp`` of ``None`` are wired as ``0.0`` (unset);
+        any non-None stop level must be a positive finite number.
+        """
+        info = self.symbol_info(symbol)
+        tick = self.symbol_info_tick(symbol)
+        price = tick.ask if order_type == OrderType.BUY else tick.bid
+
+        def _stop(value: float | None) -> float:
+            if value is None:
+                return 0.0
+            if not math.isfinite(value) or value <= 0:
+                raise TradeRequestError(
+                    f"stop level must be a positive finite number, got {value!r}"
+                )
+            return value
+
+        request = TradeRequest(
+            action=TradeAction.DEAL,
+            magic=magic,
+            symbol=symbol,
+            volume=volume,
+            price=price,
+            sl=_stop(sl),
+            tp=_stop(tp),
+            deviation=deviation,
+            type=order_type,
+            type_filling=filling if filling is not None else OrderFilling.FOK,
+            comment=comment,
+        )
+        normalized = normalize_trade_request(request, info, filling=filling)
+        return self.order_send(normalized)
+
+    def buy(
+        self,
+        symbol: str,
+        volume: float,
+        *,
+        sl: float | None = None,
+        tp: float | None = None,
+        magic: int = 0,
+        comment: str = "",
+        deviation: int = _DEFAULT_DEVIATION,
+        filling: OrderFilling | None = None,
+    ) -> TradeResult:
+        """Place a market BUY and return :class:`TradeResult`.
+
+        Uses the current ask price from ``symbol_info_tick``, symbol-aware
+        volume/price validation, and auto-resolved filling when none is forced.
+        """
+        return self._market_deal(
+            OrderType.BUY,
+            symbol,
+            volume,
+            sl=sl,
+            tp=tp,
+            magic=magic,
+            comment=comment,
+            deviation=deviation,
+            filling=filling,
+        )
+
+    def sell(
+        self,
+        symbol: str,
+        volume: float,
+        *,
+        sl: float | None = None,
+        tp: float | None = None,
+        magic: int = 0,
+        comment: str = "",
+        deviation: int = _DEFAULT_DEVIATION,
+        filling: OrderFilling | None = None,
+    ) -> TradeResult:
+        """Place a market SELL and return :class:`TradeResult`.
+
+        Uses the current bid price from ``symbol_info_tick``, symbol-aware
+        volume/price validation, and auto-resolved filling when none is forced.
+        """
+        return self._market_deal(
+            OrderType.SELL,
+            symbol,
+            volume,
+            sl=sl,
+            tp=tp,
+            magic=magic,
+            comment=comment,
+            deviation=deviation,
+            filling=filling,
+        )
+
+    def close_position(
+        self,
+        ticket: int,
+        *,
+        deviation: int = _DEFAULT_DEVIATION,
+        comment: str = "",
+    ) -> TradeResult:
+        """Close an open position by ticket and return :class:`TradeResult`.
+
+        Sends an opposing market deal for the full position volume at the
+        current market price (bid to close a buy, ask to close a sell).
+        Raises :class:`ValueError` when no open position matches ``ticket``.
+        """
+        position = self._position_by_ticket(ticket)
+        info = self.symbol_info(position.symbol)
+        tick = self.symbol_info_tick(position.symbol)
+        close_type = OrderType.SELL if position.is_buy else OrderType.BUY
+        price = tick.bid if position.is_buy else tick.ask
+        request = TradeRequest(
+            action=TradeAction.DEAL,
+            magic=position.magic,
+            symbol=position.symbol,
+            volume=position.volume,
+            price=price,
+            sl=0.0,
+            tp=0.0,
+            deviation=deviation,
+            type=close_type,
+            type_filling=OrderFilling.FOK,
+            position=ticket,
+            comment=comment,
+        )
+        normalized = normalize_trade_request(request, info)
+        return self.order_send(normalized)
+
+    def close_all(
+        self,
+        *,
+        magic: int,
+        deviation: int = _DEFAULT_DEVIATION,
+        comment: str = "",
+    ) -> tuple[TradeResult, ...]:
+        """Close every open position whose ``magic`` matches.
+
+        ``magic`` is required and keyword-only so bots cannot accidentally
+        close manual trades (which use ``magic == 0``) unless explicitly
+        intended. Returns an empty tuple when no position matches.
+        """
+        results: list[TradeResult] = []
+        for position in self.positions():
+            if position.magic == magic:
+                results.append(
+                    self.close_position(
+                        position.ticket, deviation=deviation, comment=comment
+                    )
+                )
+        return tuple(results)
+
+    def _position_by_ticket(self, ticket: int) -> Position:
+        for position in self.positions():
+            if position.ticket == ticket:
+                return position
+        raise ValueError(f"position {ticket} not found")
 
     def history_orders_get(
         self,
@@ -640,6 +908,36 @@ class SyntiqMT5:
     @classmethod
     def _range(cls, start: datetime, end: datetime) -> tuple[datetime, datetime]:
         normalized = cls._utc(start), cls._utc(end)
+        if normalized[0] > normalized[1]:
+            raise ValueError("date_from must be before or equal to date_to")
+        return normalized
+
+    def _server_utc(self, value: datetime) -> datetime:
+        """Normalize an aware datetime to UTC, then shift to broker server time.
+
+        Applies :meth:`_utc` (which rejects naive datetimes) first, then adds
+        the configured :attr:`_server_offset`. With no offset this is identical
+        to :meth:`_utc`.
+
+        Args:
+            value: Timezone-aware datetime in true UTC.
+
+        Returns:
+            The server-clock equivalent as an aware UTC datetime.
+
+        Raises:
+            ValueError: If ``value`` is naive.
+        """
+        utc = self._utc(value)
+        if self._server_offset is not None:
+            return utc + self._server_offset
+        return utc
+
+    def _server_range(
+        self, start: datetime, end: datetime
+    ) -> tuple[datetime, datetime]:
+        """Like :meth:`_range`, but normalizes both boundaries to server time."""
+        normalized = self._server_utc(start), self._server_utc(end)
         if normalized[0] > normalized[1]:
             raise ValueError("date_from must be before or equal to date_to")
         return normalized

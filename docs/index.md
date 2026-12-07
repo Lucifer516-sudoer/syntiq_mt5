@@ -21,7 +21,7 @@ predictable failures, and a Python-native developer experience.
 </div>
 
 <div class="syntiq-badges">
-  <span>Python 3.12+</span>
+  <span>Python 3.11+</span>
   <span>Fully typed</span>
   <span>Demo-first</span>
 </div>
@@ -66,7 +66,7 @@ pip install syntiq-mt5
 <section class="syntiq-proof" markdown>
 <div><strong>1</strong><span>managed process-global session</span></div>
 <div><strong>0</strong><span>ambiguous result wrappers</span></div>
-<div><strong>158</strong><span>contract tests</span></div>
+<div><strong>216</strong><span>contract tests</span></div>
 <div><strong>100%</strong><span>typed public package</span></div>
 </section>
 
@@ -74,7 +74,7 @@ pip install syntiq-mt5
 
 Syntiq does not mirror thirty native functions behind thirty thin wrappers. One
 session concentrates the hard parts: terminal ownership, error capture, UTC
-normalization, response conversion, and resource cleanup.
+normalization, broker-clock mapping, response conversion, and resource cleanup.
 
 <section class="syntiq-feature-grid">
 <article class="syntiq-feature">
@@ -95,7 +95,7 @@ normalization, response conversion, and resource cleanup.
 <article class="syntiq-feature">
   <span class="syntiq-feature__number">04</span>
   <h3>Test anywhere</h3>
-  <p>Inject an adapter and run deterministic strategy tests on Linux, macOS, Windows, or CI without a terminal.</p>
+  <p>Inject <code>InMemoryAdapter</code> and run deterministic strategy tests on Linux, macOS, Windows, or CI without a terminal.</p>
 </article>
 </section>
 
@@ -125,13 +125,31 @@ over global state.
 </div>
 </section>
 
+## Raw `MetaTrader5` vs `syntiq_mt5`
+
+The official package is powerful but forgiving in exactly the ways that cost
+money in live trading. `syntiq-mt5` closes those gaps at the type level.
+
+| Failure mode with raw `MetaTrader5` | How `syntiq-mt5` prevents it |
+|---|---|
+| `last_error()` is overwritten by the next call — you lose the real error. | Every call captures `last_error()` atomically, locked to the session. |
+| Empty results and failures both look like falsy/`None`. | Empty is an explicit `tuple` (`()`); failures raise typed `MT5Error`. |
+| `copy_rates_range()` / `copy_ticks_range()` shift 2–3 hours live because MT5 timestamps are broker server time, not true UTC. | Optional `server_offset` maps true-UTC inputs to broker server time; `server_now()` and `detect_server_offset()` help you derive it. |
+| `candles()` position `0` is the still-forming bar — lookahead bias in backtests. | `candles()` starts at position `1` by default; opt in to `include_current=True`. |
+| `sl=0` / `tp=0` silently mean "no stop" but are indistinguishable from a real zero level. | High-level helpers use `None` for unset stops; `0` is a real, wired level. |
+| Non-finite prices/volumes reach the terminal and fail opaquely. | Pre-flight guard rejects `NaN`/`inf`/`-inf` before the request is sent. |
+| Picking a `OrderFilling` mode the symbol doesn't support rejects the trade. | Filling mode auto-resolves from `symbol_info.filling_mode` (FOK → IOC → RETURN). |
+| Strategy tests need a live MT5 terminal or hand-rolled string-matching fakes. | `InMemoryAdapter` is a typed, stateful test double with call recording and failure injection. |
+| `MetaTrader5` is Windows-only — Linux/macOS clients can't run a local terminal. | `RemoteMT5Adapter` + `syntiq-mt5-bridge` drive a Windows/Wine or VPS terminal over HTTP/JSON; see the Remote Execution guide. |
+| Tests can accidentally close manual (`magic == 0`) trades. | `close_all(*, magic=int)` requires an explicit magic. |
+
 ## Start where you are
 
 <div class="syntiq-paths" markdown>
 
 [**Connect safely**<br><span>Credentials, context management, and your first account snapshot.</span>](quickstart.md)
 
-[**Read the market**<br><span>Quotes, completed candles, tick history, and managed market depth.</span>](market-data.md)
+[**Read the market**<br><span>Quotes, completed candles, tick history, managed market depth, and broker-clock mapping.</span>](market-data.md)
 
 [**Build trade flows**<br><span>Validate requests, separate transport from broker decisions, and execute deliberately.</span>](trading.md)
 

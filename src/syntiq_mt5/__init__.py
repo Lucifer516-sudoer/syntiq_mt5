@@ -26,6 +26,7 @@ from syntiq_mt5.errors import (
     MT5PayloadError,
     MT5PlatformError,
     MT5StateError,
+    MT5TransportError,
 )
 from syntiq_mt5.history.models import Deal
 from syntiq_mt5.market.candles import Candle
@@ -63,6 +64,7 @@ __all__ = [
     "MT5PayloadError",
     "MT5PlatformError",
     "MT5StateError",
+    "MT5TransportError",
     "Order",
     "OrderFilling",
     "OrderReason",
