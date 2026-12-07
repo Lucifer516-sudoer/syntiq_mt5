@@ -121,6 +121,22 @@ class TestCodec:
         assert decode({"__mt5_tuple__": [1, 2]}) == (1, 2)
         assert decode({"__mt5_array__": {"cols": ["a"], "rows": [[1]]}}) == [{"a": 1}]
 
+    def test_simple_namespace_round_trip(self):
+        from types import SimpleNamespace
+
+        from syntiq_mt5._internal.codec import decode, encode
+
+        ns = SimpleNamespace(login=7, name="EURUSD", digits=2)
+        encoded = encode(ns)
+        assert encoded == {
+            "__mt5_struct__": {"login": 7, "name": "EURUSD", "digits": 2}
+        }
+        decoded = decode(encoded)
+        assert isinstance(decoded, SimpleNamespace)
+        assert decoded.login == 7
+        assert decoded.name == "EURUSD"
+        assert decoded.digits == 2
+
     def test_numpy_structured_array_simulation(self):
         from syntiq_mt5._internal.codec import decode, encode
 
@@ -572,3 +588,499 @@ class TestRemoteAdapter:
 
         # No retry: the backend op must have run exactly once.
         assert calls["n"] == 1
+
+
+# ---------------------------------------------------------------------------
+# T5: end-to-end integration — real SyntiqMT5 + RemoteMT5Adapter + bridge.
+#
+# These tests drive a real SyntiqMT5 session over the wire against a fake
+# backend, exercising initialize/login/account_info/shutdown, market data,
+# positions, order_check/order_send, and buy/sell/close_position.
+# ---------------------------------------------------------------------------
+
+_ACCOUNT_INFO_DEFAULTS = dict(
+    login=123456,
+    trade_mode=0,
+    leverage=100,
+    limit_orders=100,
+    margin_so_mode=0,
+    trade_allowed=True,
+    trade_expert=True,
+    margin_mode=0,
+    currency_digits=2,
+    fifo_close=False,
+    balance=10_000.0,
+    credit=0.0,
+    profit=0.0,
+    equity=10_000.0,
+    margin=0.0,
+    margin_free=10_000.0,
+    margin_level=0.0,
+    margin_so_call=0.0,
+    margin_so_so=0.0,
+    margin_initial=0.0,
+    margin_maintenance=0.0,
+    assets=0.0,
+    liabilities=0.0,
+    commission_blocked=0.0,
+    name="Test User",
+    server="TestServer",
+    currency="USD",
+    company="Test Co",
+)
+
+_SYMBOL_INFO_DEFAULTS = dict(
+    custom=False,
+    chart_mode=0,
+    select=True,
+    visible=True,
+    session_deals=0,
+    session_buy_orders=0,
+    session_sell_orders=0,
+    volume=0,
+    volumehigh=0,
+    volumelow=0,
+    time=0,
+    digits=2,
+    spread=10,
+    spread_float=False,
+    ticks_bookdepth=0,
+    trade_calc_mode=0,
+    trade_mode=0,
+    start_time=0,
+    expiration_time=0,
+    trade_stops_level=0,
+    trade_freeze_level=0,
+    trade_exemode=0,
+    swap_mode=0,
+    swap_rollover3days=0,
+    margin_hedged_use_leg=False,
+    expiration_mode=0,
+    filling_mode=0,
+    order_mode=0,
+    order_gtc_mode=0,
+    option_mode=0,
+    option_right=0,
+    bid=1.09,
+    bidhigh=1.09,
+    bidlow=1.09,
+    ask=1.11,
+    askhigh=1.11,
+    asklow=1.11,
+    last=1.10,
+    lasthigh=1.10,
+    lastlow=1.10,
+    volume_real=0.0,
+    volumehigh_real=0.0,
+    volumelow_real=0.0,
+    option_strike=0.0,
+    point=0.0001,
+    trade_tick_value=1.0,
+    trade_tick_value_profit=1.0,
+    trade_tick_value_loss=1.0,
+    trade_tick_size=0.01,
+    trade_contract_size=100000.0,
+    trade_accrued_interest=0.0,
+    trade_face_value=0.0,
+    trade_liquidity_rate=0.0,
+    volume_min=0.01,
+    volume_max=100.0,
+    volume_step=0.01,
+    volume_limit=0.0,
+    swap_long=0.0,
+    swap_short=0.0,
+    margin_initial=0.0,
+    margin_maintenance=0.0,
+    session_volume=0.0,
+    session_turnover=0.0,
+    session_interest=0.0,
+    session_buy_orders_volume=0.0,
+    session_sell_orders_volume=0.0,
+    session_open=0.0,
+    session_close=0.0,
+    session_aw=0.0,
+    session_price_settlement=0.0,
+    session_price_limit_min=0.0,
+    session_price_limit_max=0.0,
+    margin_hedged=0.0,
+    price_change=0.0,
+    price_volatility=0.0,
+    price_theoretical=0.0,
+    price_greeks_delta=0.0,
+    price_greeks_theta=0.0,
+    price_greeks_gamma=0.0,
+    price_greeks_vega=0.0,
+    price_greeks_rho=0.0,
+    price_greeks_omega=0.0,
+    price_sensitivity=0.0,
+    basis="",
+    category="",
+    currency_base="USD",
+    currency_profit="USD",
+    currency_margin="USD",
+    bank="",
+    exchange="",
+    formula="",
+    isin="",
+    name="EURUSD",
+    page="",
+    path="",
+    description="Euro vs US Dollar",
+)
+
+
+def _account_info_ns(**overrides):
+    from types import SimpleNamespace
+
+    fields = dict(_ACCOUNT_INFO_DEFAULTS)
+    fields.update(overrides)
+    return SimpleNamespace(**fields)
+
+
+def _symbol_info_ns(**overrides):
+    from types import SimpleNamespace
+
+    fields = dict(_SYMBOL_INFO_DEFAULTS)
+    fields.update(overrides)
+    return SimpleNamespace(**fields)
+
+
+def _symbol_tick_ns(bid=1.09, ask=1.11):
+    from types import SimpleNamespace
+
+    return SimpleNamespace(
+        time=0,
+        bid=bid,
+        ask=ask,
+        last=1.10,
+        volume=100,
+        time_msc=0,
+        flags=0,
+        volume_real=100.0,
+    )
+
+
+def _position_ns(ticket=5, kind="BUY", **overrides):
+    from types import SimpleNamespace
+
+    from syntiq_mt5.enums import PositionType
+
+    fields = dict(
+        ticket=ticket,
+        time=0,
+        time_msc=0,
+        time_update=0,
+        time_update_msc=0,
+        type=PositionType.BUY if kind == "BUY" else PositionType.SELL,
+        magic=0,
+        identifier=0,
+        volume=0.1,
+        price_open=1.10,
+        sl=0.0,
+        tp=0.0,
+        price_current=1.11,
+        swap=0.0,
+        profit=0.0,
+        symbol="EURUSD",
+        comment="",
+        external_id="",
+        digits=2,
+        point=0.0001,
+    )
+    fields.update(overrides)
+    return SimpleNamespace(**fields)
+
+
+class TestSyntiqIntegration:
+    """T5: real SyntiqMT5 end-to-end over the remote bridge."""
+
+    def _session(self, bridge):
+        port, backend = bridge
+        from syntiq_mt5 import SyntiqMT5
+        from syntiq_mt5.remote import RemoteMT5Adapter
+
+        # initialize/shutdown are needed by every `with mt5:` context; register
+        # them once here so individual tests only override the ops they probe.
+        backend._ops["initialize"] = lambda: True
+        backend._ops["shutdown"] = lambda: None
+
+        client = RemoteMT5Adapter(f"http://127.0.0.1:{port}", token="test-secret")
+        mt5 = SyntiqMT5(adapter=client)
+        return mt5, client, backend
+
+    def test_initialize_login_account_info_shutdown_lifecycle(self, bridge):
+        mt5, client, backend = self._session(bridge)
+        backend._ops["initialize"] = lambda: True
+        backend._ops["login"] = lambda: None
+        backend._ops["account_info"] = lambda: _account_info_ns(login=42)
+        backend._ops["shutdown"] = lambda: None
+        try:
+            with mt5:
+                assert mt5.account_info().login == 42
+        finally:
+            client.close()
+
+    def test_candles_round_trip(self, bridge):
+        mt5, client, backend = self._session(bridge)
+        backend._ops["copy_rates_from_pos"] = lambda *a, **k: [
+            dict(time=1000, open=1.1, high=1.2, low=1.0, close=1.15)
+        ]
+        try:
+            with mt5:
+                bars = mt5.candles("EURUSD", 16, 5)
+            assert len(bars) == 1
+            assert bars[0].close == 1.15
+        finally:
+            client.close()
+
+    def test_copy_rates_range_passes_tz_aware_datetimes(self, bridge):
+        mt5, client, backend = self._session(bridge)
+        captured = {}
+
+        def op(*args, **kwargs):
+            captured["args"] = args
+            captured["kwargs"] = kwargs
+            return []
+
+        backend._ops["copy_rates_range"] = op
+        start = datetime(2026, 1, 1, tzinfo=UTC)
+        end = datetime(2026, 2, 1, tzinfo=UTC)
+        try:
+            with mt5:
+                mt5.copy_rates_range("EURUSD", 16, start, end)
+        finally:
+            client.close()
+        # Datetime args crossed the wire as ISO strings and came back as
+        # aware datetimes (shifted to server time; offset=None => identity).
+        assert captured["args"][2] == start
+        assert captured["args"][3] == end
+        assert captured["args"][2].tzinfo is not None
+
+    def test_copy_ticks_range_structured_array(self, bridge):
+        mt5, client, backend = self._session(bridge)
+        backend._ops["copy_ticks_range"] = lambda *a, **k: [
+            dict(
+                time=1000,
+                bid=1.09,
+                ask=1.11,
+                last=1.10,
+                volume=1,
+                time_msc=0,
+                flags=0,
+                volume_real=1.0,
+            )
+        ]
+        try:
+            with mt5:
+                ticks = mt5.copy_ticks_range(
+                    "EURUSD",
+                    datetime(2026, 1, 1, tzinfo=UTC),
+                    datetime(2026, 2, 1, tzinfo=UTC),
+                    1,
+                )
+            assert len(ticks) == 1
+            assert ticks[0].bid == 1.09
+            assert ticks[0].ask == 1.11
+        finally:
+            client.close()
+
+    def test_positions(self, bridge):
+        mt5, client, backend = self._session(bridge)
+        backend._ops["positions_get"] = lambda *a, **k: [_position_ns(ticket=7)]
+        backend._ops["symbol_info"] = lambda symbol: _symbol_info_ns()
+        try:
+            with mt5:
+                positions = mt5.positions()
+            assert len(positions) == 1
+            assert positions[0].ticket == 7
+        finally:
+            client.close()
+
+    def test_order_check(self, bridge):
+        mt5, client, backend = self._session(bridge)
+        backend._ops["order_check"] = lambda *a, **k: SimpleNamespace(
+            retcode=0,
+            balance=10_000.0,
+            equity=10_000.0,
+            profit=0.0,
+            margin=0.0,
+            margin_free=10_000.0,
+            margin_level=0.0,
+            comment="Done",
+        )
+        from syntiq_mt5 import OrderType, TradeAction, TradeRequest
+
+        request = TradeRequest(
+            action=TradeAction.DEAL,
+            symbol="EURUSD",
+            volume=0.1,
+            type=OrderType.BUY,
+            price=1.11,
+        )
+        try:
+            with mt5:
+                result = mt5.order_check(request)
+            assert result.accepted is True
+            assert result.balance == 10_000.0
+        finally:
+            client.close()
+
+    def test_order_send(self, bridge):
+        mt5, client, backend = self._session(bridge)
+        backend._ops["order_send"] = lambda *a, **k: SimpleNamespace(
+            retcode=10009,
+            deal=7,
+            order=8,
+            volume=0.1,
+            price=1.11,
+            bid=1.09,
+            ask=1.11,
+            comment="Done",
+            request_id=11,
+            retcode_external=0,
+        )
+        from syntiq_mt5 import OrderType, TradeAction, TradeRequest
+
+        request = TradeRequest(
+            action=TradeAction.DEAL,
+            symbol="EURUSD",
+            volume=0.1,
+            type=OrderType.BUY,
+            price=1.11,
+        )
+        try:
+            with mt5:
+                result = mt5.order_send(request)
+            assert result.retcode == 10009
+            assert result.is_successful is True
+            assert result.deal == 7
+        finally:
+            client.close()
+
+    def test_buy_uses_ask_and_buy_type(self, bridge):
+        mt5, client, backend = self._session(bridge)
+        captured = {}
+
+        def order_send(*args, **kwargs):
+            captured["request"] = args[0]
+            return SimpleNamespace(
+                retcode=10009,
+                deal=7,
+                order=8,
+                volume=0.1,
+                price=1.11,
+                bid=1.09,
+                ask=1.11,
+                comment="Done",
+                request_id=11,
+                retcode_external=0,
+            )
+
+        backend._ops["symbol_info"] = lambda symbol: _symbol_info_ns()
+        backend._ops["symbol_info_tick"] = lambda symbol: _symbol_tick_ns(
+            bid=1.09, ask=1.11
+        )
+        backend._ops["order_send"] = order_send
+        try:
+            with mt5:
+                result = mt5.buy("EURUSD", 0.1)
+            assert result.retcode == 10009
+            req = captured["request"]
+            from syntiq_mt5.enums import OrderType
+
+            assert req["type"] == int(OrderType.BUY)
+            assert req["price"] == 1.11  # ask
+        finally:
+            client.close()
+
+    def test_sell_uses_bid_and_sell_type(self, bridge):
+        mt5, client, backend = self._session(bridge)
+        captured = {}
+
+        def order_send(*args, **kwargs):
+            captured["request"] = args[0]
+            return SimpleNamespace(
+                retcode=10009,
+                deal=7,
+                order=8,
+                volume=0.1,
+                price=1.09,
+                bid=1.09,
+                ask=1.11,
+                comment="Done",
+                request_id=11,
+                retcode_external=0,
+            )
+
+        backend._ops["symbol_info"] = lambda symbol: _symbol_info_ns()
+        backend._ops["symbol_info_tick"] = lambda symbol: _symbol_tick_ns(
+            bid=1.09, ask=1.11
+        )
+        backend._ops["order_send"] = order_send
+        try:
+            with mt5:
+                result = mt5.sell("EURUSD", 0.1)
+            assert result.retcode == 10009
+            req = captured["request"]
+            from syntiq_mt5.enums import OrderType
+
+            assert req["type"] == int(OrderType.SELL)
+            assert req["price"] == 1.09  # bid
+        finally:
+            client.close()
+
+    def test_close_position_opposing_deal(self, bridge):
+        mt5, client, backend = self._session(bridge)
+        captured = {}
+
+        def order_send(*args, **kwargs):
+            captured["request"] = args[0]
+            return SimpleNamespace(
+                retcode=10009,
+                deal=8,
+                order=9,
+                volume=0.1,
+                price=1.09,
+                bid=1.09,
+                ask=1.11,
+                comment="Done",
+                request_id=12,
+                retcode_external=0,
+            )
+
+        backend._ops["positions_get"] = lambda *a, **k: [
+            _position_ns(ticket=5, kind="BUY")
+        ]
+        backend._ops["symbol_info"] = lambda symbol: _symbol_info_ns()
+        backend._ops["symbol_info_tick"] = lambda symbol: _symbol_tick_ns(
+            bid=1.09, ask=1.11
+        )
+        backend._ops["order_send"] = order_send
+        try:
+            with mt5:
+                result = mt5.close_position(5)
+            assert result.retcode == 10009
+            req = captured["request"]
+            from syntiq_mt5.enums import OrderType
+
+            # Closing a BUY position sends an opposing SELL deal.
+            assert req["type"] == int(OrderType.SELL)
+            assert req["position"] == 5
+            assert req["price"] == 1.09  # bid to close a buy
+        finally:
+            client.close()
+
+    def test_wrong_token_propagates_as_transport_error(self, bridge):
+        port, backend = bridge
+        backend._ops["account_info"] = lambda: _account_info_ns()
+        from syntiq_mt5 import MT5TransportError, SyntiqMT5
+        from syntiq_mt5.remote import RemoteMT5Adapter
+
+        client = RemoteMT5Adapter(f"http://127.0.0.1:{port}", token="wrong-token")
+        mt5 = SyntiqMT5(adapter=client)
+        try:
+            with pytest.raises(MT5TransportError) as exc_info, mt5:
+                mt5.account_info()
+            assert exc_info.value.code == 401
+        finally:
+            client.close()
