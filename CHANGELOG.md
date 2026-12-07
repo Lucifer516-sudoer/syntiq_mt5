@@ -4,6 +4,35 @@ All notable changes to this project are documented in this file.
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-07
+
+### Added
+
+- Cross-platform remote execution: `RemoteMT5Adapter` (`syntiq_mt5.remote`)
+  lets `SyntiqMT5` drive a MetaTrader 5 terminal running on Windows/Wine or a
+  Windows VPS over HTTP/JSON, so Linux and macOS clients can trade natively
+  without a local terminal.
+- `syntiq-mt5-bridge` console entry point (`syntiq_mt5.bridge:main`): a
+  zero-third-party bridge server (`ThreadingHTTPServer` + `MetaTrader5`) with
+  `GET /health`, `POST /call`, a strict `ALLOWED_OPS` allowlist, Bearer token
+  auth (`hmac.compare_digest` against `SYNTIQ_BRIDGE_TOKEN`), default bind
+  `127.0.0.1:8765`, and fail-fast startup on a missing/empty token.
+- `src/syntiq_mt5/_internal/codec.py`: pure-stdlib JSON wire codec shared by
+  bridge and client (`__mt5_dt__`, `__mt5_struct__`, `__mt5_tuple__`,
+  `__mt5_array__`), no NumPy import required.
+- `MT5TransportError(MT5Error)` for transport/auth/timeout failures, exported
+  from the `syntiq_mt5` top-level namespace; `order_send` is invoked at most
+  once per call (no automatic retries).
+- `[project.optional-dependencies] remote = ["httpx>=0.27"]` so core Windows
+  installs stay lightweight; importing `RemoteMT5Adapter` without `httpx`
+  raises `ImportError` with install instructions.
+- `docs/remote.md`: deployment guide (Wine container, Windows VPS via SSH /
+  Tailscale, security checklist).
+
+### Changed
+
+- Bumped version `0.2.0` → `0.3.0`.
+
 ## [0.2.0] - 2026-12-07
 
 ### Added
