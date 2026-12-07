@@ -146,6 +146,7 @@ nav:
   - Guides:
       - Market Data: market-data.md
       - Trading Safely: trading.md
+      - Remote Execution: remote.md
   - Reference:
       - Public API: api-session.md
   - Development:

@@ -24,7 +24,10 @@ sentinels. `syntiq-mt5` puts those details behind one managed session:
 - ergonomic high-level execution helpers (`buy`, `sell`, `close_position`,
   `close_all`);
 - `InMemoryAdapter`, a typed test double so strategy tests run on Linux,
-  macOS, Windows, and CI without a live terminal.
+  macOS, Windows, and CI without a live terminal;
+- remote execution over HTTP/JSON (`RemoteMT5Adapter` +
+  `syntiq-mt5-bridge`) so Linux/macOS clients can drive a Windows/Wine or
+  Windows VPS terminal — see `docs/remote.md`.
 
 ## Requirements
 
