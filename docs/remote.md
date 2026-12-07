@@ -89,8 +89,13 @@ reach it from your Linux/macOS machine over:
 
 - **SSH port-forward:** `ssh -L 8765:127.0.0.1:8765 user@vps`, then connect
   the client to `http://127.0.0.1:8765`.
-- **Tailscale / WireGuard:** connect both peers to the same private network
-  and bind the bridge to `127.0.0.1` (reached over the tunnel).
+- **Tailscale / WireGuard:** connect both peers to the same private network,
+  then bind `SYNTIQ_BRIDGE_HOST` to the VPS's private Tailscale/WireGuard
+  interface IP (for example `100.x.y.z`) — not `127.0.0.1` (a remote peer
+  cannot reach localhost directly over the tunnel) and not `0.0.0.0`
+  (exposes the port to every interface). Connect the client to
+  `http://<tailscale-ip>:8765`. Alternatively keep `127.0.0.1` and use SSH
+  port-forwarding (`ssh -L 8765:127.0.0.1:8765 user@vps`) or `tailscale serve`.
 
 ## Security checklist
 
