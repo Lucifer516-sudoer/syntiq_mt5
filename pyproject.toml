@@ -1,6 +1,6 @@
 [project]
 name = "syntiq-mt5"
-version = "0.2.0"
+version = "0.3.0"
 description = "A typed, testable Python interface for MetaTrader 5."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -24,6 +24,12 @@ dependencies = [
   "pydantic>=2.12,<3",
 ]
 
+[project.optional-dependencies]
+remote = ["httpx>=0.27"]
+
+[project.scripts]
+syntiq-mt5-bridge = "syntiq_mt5.bridge:main"
+
 [project.urls]
 Documentation = "https://lucifer516-sudoer.github.io/syntiq_mt5/"
 Issues = "https://github.com/Lucifer516-sudoer/syntiq_mt5/issues"
@@ -43,6 +49,7 @@ include = ["src/syntiq_mt5", "README.md", "LICENSE", "CHANGELOG.md", "pyproject.
 
 [dependency-groups]
 dev = [
+  "httpx>=0.27",
   "mkdocs>=1.6.1,<2",
   "mkdocs-material>=9.7.6,<10",
   "mkdocstrings[python]>=1.0.4,<2",
