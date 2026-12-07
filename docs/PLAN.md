@@ -1,87 +1,72 @@
-# Implementation Plan — syntiq-mt5 v0.2.0 hardening
+# Implementation Plan — syntiq-mt5 remote execution (v0.3.0)
 
-Ordered tasks. Each task has an associated test (written first, per TDD). Mark a task done only when its test passes and checks are green.
+Ordered tasks. Each task has an associated test (written first, per TDD). Mark a task done only when its test passes and checks are green. Planning files (`SPEC.md`, `DECISIONS.md`, `PLAN.md`) are intentionally excluded from `mkdocs.yml` `nav` and must not leak onto GitHub Pages.
 
-## Phase A: Python floor & config (task 1)
+## Phase 1: Error type (task 1)
 
-**T1 — Lower requires-python to >=3.11 and align tooling**
-- `pyproject.toml`: `requires-python = ">=3.11"`, classifiers add 3.11 (keep 3.12, 3.13)
-- `mypy.ini`: `python_version = 3.11`
-- `ruff.toml`: `target-version = "py311"`
-- `.github/workflows/ci.yml` quality matrix: add `3.11` (keep 3.12, 3.13)
-- Test: run `uv run ruff check`, `uv run mypy src`, `uv run pytest` — all green; confirm no 3.12-only syntax introduced
+**T1 — Add `MT5TransportError(MT5Error)` and export it**
+- `src/syntiq_mt5/errors.py`: add `class MT5TransportError(MT5Error)` inheriting `(operation, code, message)`; no new members.
+- `src/syntiq_mt5/__init__.py`: import `MT5TransportError` from errors and add to `__all__` (grouped with the other error subclasses).
+- Test (`tests/test_remote_bridge.py` or focused): import + `issubclass(MT5TransportError, MT5Error)`; construct `(operation, code, message)` and assert `.operation/.code/.message`; present in `syntiq_mt5.__all__`.
 
-## Phase B: Broker server-clock awareness (tasks 2-3)
+## Phase 2: Wire codec (task 2)
 
-**T2 — Broker-clock fields + helpers in session.py**
-- Constructor: `server_offset: timedelta | None = None` → `self._server_offset`
-- `server_now() -> datetime`
-- `detect_server_offset(cls, symbol, tick=None) -> timedelta | None` classmethod (whole-hour + half-hour rounding, tolerance ~±5 min)
-- `_server_utc(value)` applying offset after `_utc()` in `copy_rates_from`, `copy_rates_range`, `copy_ticks_from`, `copy_ticks_range`
-- Docstrings: true-UTC → broker-server mapping; naive datetimes still rejected
-- Test: positive offset, negative offset, half-hour offset, naive rejection, `None` passthrough, `server_now()`, `detect_server_offset()`
+**T2 — Implement `src/syntiq_mt5/_internal/codec.py` `encode`/`decode`**
+- `encode(value) -> Any`: datetime→`{"__mt5_dt__": isoformat}`; namedtuple (`_asdict`)→`{"__mt5_struct__": {...}}`; tuple→`{"__mt5_tuple__": [...]}`; list/dict recurse; numpy structured array (duck-typed `.dtype.names`)→`{"__mt5_array__": {"cols":[...], "rows":[[...]...]}}`, scalars via `.item()`; primitives passthrough; else `TypeError`.
+- `decode(value) -> Any`: inverse mapping; struct→`types.SimpleNamespace`; tuple→`tuple`; array→`list[dict]`; datetime→`datetime.fromisoformat`; containers recurse; primitives passthrough.
+- Test: round-trip datetime, namedtuple→struct, tuple, numpy structured array→list[dict], nested structures; `TypeError` on unencodable; decode output digestible by a hand-rolled `_mapping`-like check (Mapping / `__dict__` / tuple branches).
 
-**T3 — Broker-clock contract tests**
-- `copy_rates_range` / `copy_ticks_range` shift by the offset through the adapter seam (verify args passed to adapter are shifted)
-- `server_offset=None` → identical behavior to current code (no regression)
+## Phase 3: Bridge server (task 3)
 
-## Phase C: Execution guards (tasks 4-5)
+**T3 — Implement `src/syntiq_mt5/bridge.py`**
+- `ALLOWED_OPS: frozenset[str]` (34 entries incl. `login`).
+- `create_bridge_server(host, port, *, token, backend=None) -> ThreadingHTTPServer`; `backend=None` resolves `import_module("MetaTrader5")` inside the factory (never module import).
+- Handler (`ThreadingHTTPServer`, `protocol_version="HTTP/1.1"`, server attrs `token`/`backend`/`lock`, `log_message` silenced): `GET /health`→`200 {"status":"ok"}`; `POST /call` → Bearer token `hmac.compare_digest` (401), `operation in ALLOWED_OPS` (400), decode args/kwargs, `with server.lock:` → `backend.op(*args,**kwargs)` + `backend.last_error()`, `200 {"value": encode(result), "error": {...}}`; backend exception → structured 500; malformed JSON → 400; every path catches `Exception` → 500 (server thread never crashes); `Content-Length` always set.
+- `main() -> None`: reads `SYNTIQ_BRIDGE_HOST` (default `127.0.0.1`), `SYNTIQ_BRIDGE_PORT` (default `8765`), `SYNTIQ_BRIDGE_TOKEN` (required; missing/empty → fail fast, stderr + non-zero exit before binding).
+- Test: fake backend (dict of callables + `last_error`); health 200; `/call` round-trip encode/decode; 401 wrong token; 400 disallowed op; 400 malformed JSON; 500 backend exception; server thread survives all error paths; missing token → startup exit != 0; `Content-Length` present; 127.0.0.1 default bind.
 
-**T4 — Finiteness guard in order_send/order_check (no symbol_info call)**
-- `_internal/trading.py`: `validate_request_finiteness(request) -> None` raises `ValueError` on NaN/inf/-inf in price/stoplimit/sl/tp/volume
-- `order_send()`/`order_check()` call it before the adapter call, using request fields only
-- Test: NaN, inf, -inf in each field rejected; valid request passes; no extra adapter call
+## Phase 4: Remote adapter (task 4)
 
-**T5 — Shared symbol-aware normalizer**
-- `_internal/trading.py`: `normalize_trade_request(request, info) -> TradeRequest` — volume bounds/step, price snap to tick_size/digits, sl/tp None→0.0 (non-None must be >0 finite), filling auto-resolve from `filling_mode` bitmask (FOK→IOC→RETURN, bitwise AND), explicit filling kept as-is
-- Test: volume below min / above max / off-step rejected; price snapped; sl/tp None vs 0 vs invalid; filling single-bit and multi-bit masks; explicit filling preserved
+**T4 — Implement `src/syntiq_mt5/remote.py` `RemoteMT5Adapter`**
+- `__init__(self, base_url, *, token=None, timeout=10.0)`: lazy `httpx` check → `ImportError('pip install "syntiq-mt5[remote]"')` if absent; token explicit→env→`ValueError`; `httpx.Client(base_url=..., timeout=...)` (no retries).
+- `health() -> dict`: `GET /health` parsed JSON; non-JSON → `MT5TransportError(-32001)`.
+- `call(operation, /, *args, **kwargs) -> AdapterReply`: encode args/kwargs, POST `/call` with `Authorization: Bearer <token>`; `httpx.HTTPError` → `MT5TransportError(operation, -32000, ...)` no retry; status ≥400 → `MT5TransportError(operation, status, message)`; non-JSON body → `MT5TransportError(operation, -32001, ...)`; 200 envelope with `error.code != 0` → `AdapterReply(failed=True, error=ErrorInfo(...))`; else `AdapterReply(data=decode(value), ...)`.
+- `close()` idempotent; `__enter__`/`__exit__`.
+- Test: ImportError without httpx (message check); token resolution explicit/env/missing→ValueError; round-trip through live bridge thread on ephemeral port; timeout → `MT5TransportError(-32000)` with handler recording call count (order_send at most once); `close()` idempotent.
 
-## Phase D: High-level order intents (tasks 6-9)
+## Phase 5: Integration suite (task 5)
 
-**T6 — `buy`/`sell` helpers**
-- `buy(symbol, volume, *, sl=None, tp=None, magic=0, comment="", deviation=20, filling=None)` → TradeResult
-- `sell(...)` same signature
-- Source price from `symbol_info_tick` (ask/bid), run normalizer, build TradeRequest, call `order_send`
-- sl/tp None → wire 0.0; non-None must be >0 finite else ValueError
-- Test: buy/sell via InMemoryAdapter, price source (ask/bid), sl/tp handling, normalizer applied
+**T5 — `tests/test_remote_bridge.py` end-to-end against real `SyntiqMT5`**
+- Spin up `create_bridge_server("127.0.0.1", 0, token="test-secret", backend=fake)` in a background thread.
+- Real `SyntiqMT5(adapter=RemoteMT5Adapter(url, token="test-secret"))` client.
+- Round trips: `initialize`/`login`/`account_info`/`shutdown` lifecycle; `candles`; `copy_rates_range` (tz-aware datetimes); `copy_ticks_range` (structured-array → list[dict] → Candle/Tick models); `positions`; `order_check`; `order_send`; `buy`; `sell`; `close_position`.
+- Security/error paths: wrong/missing Bearer token → 401 → `MT5TransportError`; disallowed operation → 400 → `MT5TransportError`; connection refused → `MT5TransportError`; `order_send` called at most once on timeout.
 
-**T7 — `close_position` helper**
-- `close_position(ticket, *, deviation=20, comment="")` → TradeResult via order_send with TRADE_ACTION... builds close request for the ticket
-- Test: closes a known ticket via adapter, returns TradeResult
+## Phase 6: Packaging (task 6)
 
-**T8 — `close_all` helper (magic required keyword-only)**
-- `close_all(*, magic: int, deviation=20, comment="") -> tuple[TradeResult, ...]`
-- Filters positions by `position.magic == magic`, closes each, returns tuple (empty when none match)
-- Test: magic scoping (closes only matching magic, leaves others), empty when none match, magic is keyword-only required
+**T6 — `pyproject.toml`: remote extra, entry point, version 0.3.0**
+- version `0.2.0` → `0.3.0`.
+- `[project.optional-dependencies] remote = ["httpx>=0.27"]`.
+- `[project.scripts] syntiq-mt5-bridge = "syntiq_mt5.bridge:main"`.
+- dev group: add `httpx>=0.27`.
+- Test: `uv build` succeeds; wheel contains new modules + `py.typed`; `remote` extra metadata present; `scripts/check_wheel.py dist/*.whl` green; `twine check dist/*` passes.
 
-**T9 — Execution contract tests**
-- Broker rejection returns TradeResult (does not raise); transport failure raises MT5Error
-- Combined guards + helpers end-to-end
+## Phase 7: Documentation (task 7)
 
-## Phase E: InMemoryAdapter (task 10)
+**T7 — Docs**
+- `docs/remote.md`: architecture overview, running on Linux/macOS via pinned Wine Docker/Podman container (minimal Dockerfile snippet), running against Windows VPS via SSH port-forward/Tailscale, security checklist (localhost binding, strong token, never expose publicly).
+- `mkdocs.yml`: wire `docs/remote.md` into nav (Guides section).
+- `README.md` and `docs/index.md`: brief mention of remote Linux/macOS support.
+- Test: `uv run mkdocs build --strict` clean.
 
-**T10 — `src/syntiq_mt5/testing.py`**
-- `InMemoryAdapter` implements `MT5Adapter` protocol
-- `calls` property recording `(operation, args, kwargs)`
-- `set_account`/`set_terminal`/`set_symbol`/`set_positions`/`set_candles`/`set_ticks`
-- `fail_next(operation, *, code, message)`, `set_trade_result(...)`
-- Per-operation stateful queue
-- Test: all setters, fail_next error path, set_trade_result, calls recording
+## Success criteria (from SPEC §10)
 
-## Phase F: Docs & examples (task 11)
+1. `pytest` passes (216 v0.2.0 tests + new remote suite), Linux and Windows CI, no live terminal.
+2. `mypy --config-file mypy.ini src` strict clean.
+3. `ruff check` + `ruff format --check` clean.
+4. `mkdocs build --strict` clean.
+5. `uv build` succeeds; `twine check dist/*` passes.
+6. Importing `RemoteMT5Adapter` without `httpx` raises `ImportError` mentioning `pip install "syntiq-mt5[remote]"`.
+7. `order_send` over remote called at most once on timeout (no retry).
 
-**T11 — Documentation**
-- `index.md`: Python 3.11+ badge, broker-clock + high-level helpers + InMemoryAdapter mentions
-- `market-data.md`: broker-clock mapping section (true UTC → server time)
-- `trading.md`: high-level helpers, guards, filling resolution
-- `development.md`: refactor FakeAdapter example → InMemoryAdapter
-- `README.md`: Python 3.11+, new features bullets
-- Test: `uv run mkdocs build --strict` green
-
-## Phase G: Changelog & release prep (task 12)
-
-**T12 — Release readiness**
-- `CHANGELOG.md`: v0.2.0 entry dated 2026-12-07 enumerating all additions
-- `uv build` + `scripts/check_wheel.py dist/*.whl` green; wheel contains `py.typed`
-- Full suite: pytest + mypy + ruff + mkdocs + wheel check all green
-- Do NOT tag/push/upload locally; print final commands
+Suggested commit order: T1→T2→T3→T4→T5→T6→T7, one commit per task, run lint/type/tests after each. Do NOT tag/push/upload locally; print final commands at the end.
