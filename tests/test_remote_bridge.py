@@ -421,3 +421,154 @@ class TestBridge:
         with pytest.raises(SystemExit) as exc_info:
             main()
         assert exc_info.value.code != 0
+
+
+# ---------------------------------------------------------------------------
+# T4: RemoteMT5Adapter (red phase — ``syntiq_mt5.remote`` does not exist yet).
+#
+# Every ``from syntiq_mt5.remote import RemoteMT5Adapter`` and
+# ``from syntiq_mt5 import MT5TransportError`` lives *inside* a test function
+# so the T1/T2/T3 tests above stay collectible while ``remote.py`` is missing.
+# These tests spin a real bridge (T3 ``create_bridge_server`` + fake backend)
+# on an ephemeral port and connect a real ``RemoteMT5Adapter`` over httpx.
+# ---------------------------------------------------------------------------
+
+_ORDER_SEND_SLEEP_SECONDS = 5.0
+
+
+class TestRemoteAdapter:
+    """T4: RemoteMT5Adapter against a real bridge (red phase)."""
+
+    # --- import / packaging -------------------------------------------------
+
+    def test_import_without_httpx(self):
+        """Module imports and the adapter is not a top-level export."""
+        from syntiq_mt5.remote import RemoteMT5Adapter
+
+        assert RemoteMT5Adapter is not None
+        import syntiq_mt5
+
+        assert "RemoteMT5Adapter" not in syntiq_mt5.__all__
+
+    # --- construction -------------------------------------------------------
+
+    def test_constructor_token_explicit(self):
+        from syntiq_mt5.remote import RemoteMT5Adapter
+
+        client = RemoteMT5Adapter("http://127.0.0.1:1", token="abc")
+        try:
+            client.close()
+            client.close()  # close() must be idempotent
+        finally:
+            client.close()
+
+    def test_constructor_token_from_env(self, monkeypatch):
+        from syntiq_mt5.remote import RemoteMT5Adapter
+
+        monkeypatch.setenv("SYNTIQ_BRIDGE_TOKEN", "envtok")
+        client = RemoteMT5Adapter("http://127.0.0.1:1")
+        try:
+            client.close()
+        finally:
+            client.close()
+
+    def test_constructor_no_token_raises_value_error(self, monkeypatch):
+        from syntiq_mt5.remote import RemoteMT5Adapter
+
+        monkeypatch.delenv("SYNTIQ_BRIDGE_TOKEN", raising=False)
+        with pytest.raises(ValueError):
+            RemoteMT5Adapter("http://127.0.0.1:1")
+
+    # --- round trips through a real bridge ----------------------------------
+
+    def test_health_round_trip(self, bridge):
+        from syntiq_mt5.remote import RemoteMT5Adapter
+
+        port, _backend = bridge
+        client = RemoteMT5Adapter(f"http://127.0.0.1:{port}", token="test-secret")
+        try:
+            assert client.health() == {"status": "ok"}
+        finally:
+            client.close()
+
+    def test_call_round_trip_through_bridge(self, bridge):
+        from syntiq_mt5.remote import RemoteMT5Adapter
+
+        port, backend = bridge
+        backend._ops["account_info"] = lambda: _AccountInfo(login=7)
+        client = RemoteMT5Adapter(f"http://127.0.0.1:{port}", token="test-secret")
+        try:
+            reply = client.call("account_info")
+            assert reply.failed is False
+            assert reply.error.code == 1
+            assert reply.error.message == "Success"
+            assert isinstance(reply.data, SimpleNamespace)
+            assert reply.data.login == 7
+        finally:
+            client.close()
+
+    def test_call_wrong_token_raises_transport_error(self, bridge):
+        from syntiq_mt5 import MT5TransportError
+        from syntiq_mt5.remote import RemoteMT5Adapter
+
+        port, _backend = bridge
+        client = RemoteMT5Adapter(f"http://127.0.0.1:{port}", token="wrong-token")
+        try:
+            with pytest.raises(MT5TransportError) as exc_info:
+                client.call("account_info")
+            assert exc_info.value.code == 401
+        finally:
+            client.close()
+
+    def test_call_disallowed_op_raises_transport_error(self, bridge):
+        from syntiq_mt5 import MT5TransportError
+        from syntiq_mt5.remote import RemoteMT5Adapter
+
+        port, _backend = bridge
+        client = RemoteMT5Adapter(f"http://127.0.0.1:{port}", token="test-secret")
+        try:
+            with pytest.raises(MT5TransportError) as exc_info:
+                client.call("mt5_shutdown")
+            assert exc_info.value.code == 400
+        finally:
+            client.close()
+
+    def test_connection_refused_raises_transport_error(self):
+        from syntiq_mt5 import MT5TransportError
+        from syntiq_mt5.remote import RemoteMT5Adapter
+
+        client = RemoteMT5Adapter(
+            "http://127.0.0.1:1", token="test-secret", timeout=2.0
+        )
+        try:
+            with pytest.raises(MT5TransportError) as exc_info:
+                client.call("account_info")
+            assert exc_info.value.code == -32000
+        finally:
+            client.close()
+
+    def test_order_send_at_most_once_on_timeout(self, bridge):
+        from syntiq_mt5 import MT5TransportError
+        from syntiq_mt5.remote import RemoteMT5Adapter
+
+        port, backend = bridge
+        calls = {"n": 0}
+
+        def order_send(*args, **kwargs):
+            calls["n"] += 1
+            time.sleep(_ORDER_SEND_SLEEP_SECONDS)
+            return
+
+        backend._ops["order_send"] = order_send
+        client = RemoteMT5Adapter(
+            f"http://127.0.0.1:{port}", token="test-secret", timeout=0.1
+        )
+        try:
+            with pytest.raises(MT5TransportError) as exc_info:
+                client.call("order_send")
+            assert exc_info.value.code == -32000
+        finally:
+            client.close()
+
+        # No retry: the backend op must have run exactly once.
+        assert calls["n"] == 1
