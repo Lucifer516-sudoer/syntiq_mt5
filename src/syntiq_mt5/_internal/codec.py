@@ -70,6 +70,12 @@ def encode(value: Any) -> Any:
     if isinstance(value, dict):
         return {key: encode(item) for key, item in value.items()}
 
+    # SimpleNamespace (and the decoded structs the client produces) -> struct.
+    if isinstance(value, SimpleNamespace):
+        return {
+            "__mt5_struct__": {name: encode(item) for name, item in vars(value).items()}
+        }
+
     # NumPy structured array: duck-typed (no numpy import).  Must come before
     # the scalar `.item()` branch because arrays can also expose `.item()`.
     dtype = getattr(value, "dtype", None)
