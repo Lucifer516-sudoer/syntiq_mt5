@@ -92,3 +92,29 @@ class Deal(MT5Model):
     def is_sell(self) -> bool:
         """Whether this is a sell deal (``DEAL_TYPE_SELL``)."""
         return self.type == DealType.SELL
+
+
+class PositionCostSummary(MT5Model):
+    """Aggregated realised costs for one closed position.
+
+    Pairs every deal that belongs to ``position_id`` in the requested window,
+    so a round-trip trade's entry and exit are summed together. All amounts are
+    in account currency; MT5 reports costs as negative values.
+
+    Attributes:
+        position_id: Position identifier the deals belong to.
+        gross_profit: Sum of raw ``profit`` before costs.
+        commission: Sum of commission charged across the deals.
+        swap: Sum of swap charged across the deals.
+        fee: Sum of additional fees across the deals.
+        net_profit: ``gross_profit + commission + swap + fee``.
+        deal_count: Number of deals that matched the position.
+    """
+
+    position_id: int
+    gross_profit: float
+    commission: float
+    swap: float
+    fee: float
+    net_profit: float
+    deal_count: int = 0

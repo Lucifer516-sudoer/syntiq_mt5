@@ -46,8 +46,9 @@ pip install syntiq-mt5   # core package; httpx not required here
 SYNTIQ_BRIDGE_TOKEN="<strong-random-token>" syntiq-mt5-bridge
 ```
 
-Binds `127.0.0.1:8765` by default. Override with
-`SYNTIQ_BRIDGE_HOST` and `SYNTIQ_BRIDGE_PORT`.
+Binds `127.0.0.1:8765` by default. Override with `SYNTIQ_BRIDGE_HOST` and
+`SYNTIQ_BRIDGE_PORT`. `SYNTIQ_BRIDGE_LOCK_TIMEOUT` (default `5` seconds) bounds
+how long a request waits for the terminal lock.
 
 ### Connecting your client
 
@@ -111,6 +112,20 @@ reach it from your Linux/macOS machine over:
 
 ## Behavior notes
 
+- **Backpressure:** `POST /call` waits at most `SYNTIQ_BRIDGE_LOCK_TIMEOUT`
+  for the terminal lock and otherwise answers `503 {"error": "bridge_busy"}`
+  *before* the backend runs, so no stale operation lands after the client gave
+  up. The client surfaces this as `MT5TransportError`. Retry reads; reconcile
+  writes explicitly.
+- **Deep healthcheck:** `GET /health` is a fast liveness check. Add `?deep=1`
+  to probe `terminal_info()` under a bounded lock wait; the response gains
+  `terminal_connected: true|false`.
+- **Disconnect safety:** client timeouts and resets no longer produce
+  `WinError 10054` tracebacks; the server keeps serving.
+- **Read recovery:** `SyntiqMT5(..., auto_reconnect=True)` transparently runs
+  `shutdown()` -> `initialize()` (and `login()` when credentials exist) and
+  retries a read once when the link drops (`-10004` / `-10005`). Writes never
+  reconnect-and-replay.
 - **No retries:** `order_send` (and every operation) crosses the adapter seam
   at most once. A timeout raises `MT5TransportError` and leaves the broker
   outcome unknown — reconcile via `positions()` / `history_deals_get()` on

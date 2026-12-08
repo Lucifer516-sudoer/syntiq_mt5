@@ -35,7 +35,7 @@ from syntiq_mt5.errors import (
     MT5PlatformError,
     MT5StateError,
 )
-from syntiq_mt5.history.models import Deal
+from syntiq_mt5.history.models import Deal, PositionCostSummary
 from syntiq_mt5.market.candles import Candle
 from syntiq_mt5.market_book.models import BookEntry
 from syntiq_mt5.orders.models import (
@@ -998,6 +998,49 @@ class SyntiqMT5:
         args, kwargs = self._history_query(date_from, date_to, group, ticket, position)
         rows = self._rows("history_deals_get", *args, **kwargs)
         return tuple(self._parse_model("history_deals_get", Deal, row) for row in rows)
+
+    def position_cost_summary(
+        self,
+        position_id: int,
+        *,
+        date_from: datetime,
+        date_to: datetime,
+    ) -> PositionCostSummary:
+        """Aggregate realised costs for one position over a date range.
+
+        Fetches deals in the inclusive UTC window, keeps those whose
+        ``position_id`` matches, and sums profit, commission, swap, and fee.
+        Entry and exit deals are therefore reported together, which is what
+        turns a round-trip into a true net cost.
+
+        Args:
+            position_id: Position identifier to summarise.
+            date_from: Inclusive window start, timezone-aware.
+            date_to: Inclusive window end, timezone-aware.
+
+        Returns:
+            A frozen :class:`PositionCostSummary`; all amounts are zero when
+            the window contains no deals for ``position_id``.
+
+        Raises:
+            ValueError: If a boundary is naive or ``date_from`` follows
+                ``date_to``.
+        """
+        deals = self.history_deals_get(date_from=date_from, date_to=date_to)
+        matched = tuple(deal for deal in deals if deal.position_id == position_id)
+        gross_profit = math.fsum(deal.profit for deal in matched)
+        commission = math.fsum(deal.commission for deal in matched)
+        swap = math.fsum(deal.swap for deal in matched)
+        fee = math.fsum(deal.fee for deal in matched)
+        return PositionCostSummary(
+            position_id=position_id,
+            gross_profit=gross_profit,
+            commission=commission,
+            swap=swap,
+            fee=fee,
+            net_profit=gross_profit + commission + swap + fee,
+            deal_count=len(matched),
+        )
 
     def history_orders_total(self, date_from: datetime, date_to: datetime) -> int:
         """Return historical-order count for an inclusive UTC date range."""

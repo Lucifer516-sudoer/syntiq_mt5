@@ -28,7 +28,7 @@ from syntiq_mt5.errors import (
     MT5StateError,
     MT5TransportError,
 )
-from syntiq_mt5.history.models import Deal
+from syntiq_mt5.history.models import Deal, PositionCostSummary
 from syntiq_mt5.market.candles import Candle
 from syntiq_mt5.market_book.models import BookEntry
 from syntiq_mt5.orders.models import (
@@ -72,6 +72,7 @@ __all__ = [
     "OrderTime",
     "OrderType",
     "Position",
+    "PositionCostSummary",
     "PositionReason",
     "PositionType",
     "SymbolInfo",

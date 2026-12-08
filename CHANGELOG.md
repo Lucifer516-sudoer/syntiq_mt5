@@ -4,6 +4,41 @@ All notable changes to this project are documented in this file.
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0] - 2026-12-08
+
+### Added
+
+- `SyntiqMT5.copy_rates_chunked()` fetches long history ranges in sequential
+  windows (3 days for M1, 14 for M2-M15, 60 for M30-H4, 365 for D1+ by
+  default), tolerates empty weekend/holiday windows, deduplicates boundary
+  bars, and returns one sorted tuple.
+- `SyntiqMT5.resolve_symbol()` maps a base name (`"EURUSD"`) to the broker's
+  exact symbol (`"EURUSD.ecn"`, `"EURUSDm"`) with case-insensitive prefix
+  matching, Market Watch selection, and clear errors on zero or ambiguous
+  matches.
+- Universal UTC normalisation: with `server_offset` configured, returned
+  `Position`, `Order`, `HistoricalOrder`, `Deal`, `Candle`, and `Tick`
+  timestamps are converted back to true UTC (`*_msc` companions included).
+- Opt-in `auto_reconnect` for reads: `-10004` / `-10005` failures on read
+  operations run `shutdown()` -> `initialize()` (-> `login()` when credentials
+  exist) and retry once, bounded by `reconnect_attempts`. Writes are never
+  replayed.
+- Bounded fresh-quote retries: `buy()`, `sell()`, and `close_position()` accept
+  `max_requote_retries` (default `0`) and only resend on `10004` (REQUOTE),
+  `10020` (PRICE_CHANGED), and `10021` (PRICE_OFF), re-fetching the tick each
+  time.
+- `PositionCostSummary` and `SyntiqMT5.position_cost_summary()` pair the deals
+  of one position and report gross profit, commission, swap, fee, and net
+  profit.
+- Bridge backpressure: `POST /call` waits at most `SYNTIQ_BRIDGE_LOCK_TIMEOUT`
+  (default 5s) for the terminal lock and answers `503 {"error":
+  "bridge_busy"}` before invoking the backend. `GET /health?deep=1` reports
+  `terminal_connected`; client disconnects no longer raise tracebacks.
+
+### Changed
+
+- Bumped version `0.3.0` -> `0.4.0`.
+
 ## [0.3.0] - 2026-12-07
 
 ### Added

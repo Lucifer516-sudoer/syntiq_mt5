@@ -39,7 +39,14 @@ bars = mt5.copy_rates_range(
 now = mt5.server_now()
 ```
 
-`server_offset=None` (the default) preserves pure-UTC behaviour exactly. Use
+When `server_offset` is configured, returned timestamps are normalised back to
+true UTC as well: `Position.time`/`time_update`, `Order.time_setup`/`time_done`,
+`Deal.time`, `Candle.time`, and `Tick.time` (plus their `*_msc` companions).
+Subtracting a server-encoded position time from `datetime.now(UTC)` therefore
+measures real elapsed time instead of drifting by the broker offset.
+
+`server_offset=None` (the default) preserves pure-UTC behaviour exactly, and
+returned timestamps pass through untouched. Use
 `SyntiqMT5.detect_server_offset("EURUSD", tick)` to derive the offset from the
 latest tick timestamp, rounded to whole-hour or half-hour increments. All
 date inputs must be timezone-aware; naive datetimes are rejected.
@@ -59,6 +66,41 @@ with SyntiqMT5() as mt5:
 ```
 
 Available history is bounded by the terminal's **Max. bars in chart** setting.
+
+### Chunked long-range downloads
+
+A single wide `copy_rates_range()` can time out or memory-spike the terminal.
+`copy_rates_chunked()` slices the range into sequential windows, drops empty
+weekend/holiday windows, deduplicates bars on overlapping boundaries, and
+returns one chronologically sorted tuple:
+
+```python
+with SyntiqMT5() as mt5:
+    bars = mt5.copy_rates_chunked(
+        "EURUSD",
+        constants.TIMEFRAME_M5,
+        datetime(2025, 1, 1, tzinfo=UTC),
+        datetime(2026, 1, 1, tzinfo=UTC),
+    )
+```
+
+Defaults are 3 days for M1, 14 for M2-M15, 60 for M30-H4, and 365 for D1+.
+Override with `chunk_days=`.
+
+### Resolving broker symbol names
+
+Brokers suffix instruments unpredictably. `resolve_symbol()` keeps an exact
+name when the terminal knows it, otherwise finds a unique case-insensitive
+prefix match, and adds it to Market Watch:
+
+```python
+with SyntiqMT5() as mt5:
+    symbol = mt5.resolve_symbol("EURUSD")  # -> "EURUSD.ecn"
+    bars = mt5.candles(symbol, constants.TIMEFRAME_H1, 100)
+```
+
+It raises `MT5CallError` when nothing matches or when several suffixes are
+ambiguous (`EURUSD.ecn` vs `EURUSD.r`) — pass the exact broker name then.
 
 ## Ticks
 

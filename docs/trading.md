@@ -90,6 +90,23 @@ with SyntiqMT5() as mt5:
   cannot accidentally close manual trades (`magic == 0`) unless explicitly
   intended. Returns an empty tuple when no position matches.
 
+### Bounded requote retries
+
+`buy()`, `sell()`, and `close_position()` accept `max_requote_retries`
+(default `0`, so existing behaviour is unchanged):
+
+```python
+result = mt5.buy("EURUSD", 0.1, max_requote_retries=2)
+```
+
+- Only `10004` (`REQUOTE`), `10020` (`PRICE_CHANGED`), and `10021`
+  (`PRICE_OFF`) trigger a resend; each attempt re-fetches `symbol_info_tick`
+  so the price is fresh.
+- `10012` (`TIMEOUT`), `10031` (`CONNECTION`), `MT5TransportError`, and every
+  other retcode send exactly once. Inspect `result.retcode` yourself when a
+  retry budget is exhausted.
+- Each resend is a real order send: keep the budget small.
+
 ## Calculations
 
 ```python
@@ -98,3 +115,14 @@ profit = mt5.order_calc_profit(OrderType.BUY, "EURUSD", 0.1, 1.1000, 1.1050)
 ```
 
 These methods accept `OrderType`, not `TradeAction`.
+
+## Cost telemetry
+
+`position_cost_summary()` pairs every deal belonging to a position in a date
+window (entry plus exit) and reports realised costs in account currency:
+
+```python
+summary = mt5.position_cost_summary(7, date_from=start, date_to=end)
+summary.gross_profit, summary.commission, summary.swap, summary.fee
+summary.net_profit  # gross + commission + swap + fee
+```
