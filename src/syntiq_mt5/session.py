@@ -64,6 +64,16 @@ _NEVER_RETRY_OPS = frozenset({"initialize", "shutdown", "login", "order_send"})
 _SYMBOL_NOT_FOUND = 4301
 """MT5 error code used when a symbol cannot be resolved."""
 
+_REQUOTE_RETCODES = frozenset(
+    {
+        constants.TRADE_RETCODE_REQUOTE,
+        constants.TRADE_RETCODE_PRICE_CHANGED,
+        constants.TRADE_RETCODE_PRICE_OFF,
+    }
+)
+"""Broker answers that become valid again with a fresh quote."""
+
+
 
 def _default_chunk_days(timeframe: int) -> int:
     """Sensible default history-chunk width for ``copy_rates_chunked``.
@@ -753,41 +763,60 @@ class SyntiqMT5:
         comment: str = "",
         deviation: int = _DEFAULT_DEVIATION,
         filling: OrderFilling | None = None,
+        max_requote_retries: int = 0,
     ) -> TradeResult:
         """Execute a market BUY or SELL and return :class:`TradeResult`.
 
         The execution price is taken from ``symbol_info_tick`` (ask for BUY,
         bid for SELL). ``sl``/``tp`` of ``None`` are wired as ``0.0`` (unset);
         any non-None stop level must be a positive finite number.
+
+        When ``max_requote_retries`` is positive, a broker requote/price-changed
+        answer re-fetches the tick and resends, at most that many times. Any
+        other retcode — including timeouts and connection loss — is returned
+        after a single send.
         """
+        if max_requote_retries < 0:
+            raise ValueError("max_requote_retries must be non-negative")
         info = self.symbol_info(symbol)
-        tick = self.symbol_info_tick(symbol)
-        price = tick.ask if order_type == OrderType.BUY else tick.bid
+        stop_loss = self._positive_stop(sl)
+        take_profit = self._positive_stop(tp)
+        attempt = 0
+        while True:
+            tick = self.symbol_info_tick(symbol)
+            price = tick.ask if order_type == OrderType.BUY else tick.bid
+            request = TradeRequest(
+                action=TradeAction.DEAL,
+                magic=magic,
+                symbol=symbol,
+                volume=volume,
+                price=price,
+                sl=stop_loss,
+                tp=take_profit,
+                deviation=deviation,
+                type=order_type,
+                type_filling=filling if filling is not None else OrderFilling.FOK,
+                comment=comment,
+            )
+            normalized = normalize_trade_request(request, info, filling=filling)
+            result = self.order_send(normalized)
+            if (
+                attempt >= max_requote_retries
+                or result.retcode not in _REQUOTE_RETCODES
+            ):
+                return result
+            attempt += 1
 
-        def _stop(value: float | None) -> float:
-            if value is None:
-                return 0.0
-            if not math.isfinite(value) or value <= 0:
-                raise TradeRequestError(
-                    f"stop level must be a positive finite number, got {value!r}"
-                )
-            return value
-
-        request = TradeRequest(
-            action=TradeAction.DEAL,
-            magic=magic,
-            symbol=symbol,
-            volume=volume,
-            price=price,
-            sl=_stop(sl),
-            tp=_stop(tp),
-            deviation=deviation,
-            type=order_type,
-            type_filling=filling if filling is not None else OrderFilling.FOK,
-            comment=comment,
-        )
-        normalized = normalize_trade_request(request, info, filling=filling)
-        return self.order_send(normalized)
+    @staticmethod
+    def _positive_stop(value: float | None) -> float:
+        """Validate an optional stop level, mapping ``None`` to ``0.0``."""
+        if value is None:
+            return 0.0
+        if not math.isfinite(value) or value <= 0:
+            raise TradeRequestError(
+                f"stop level must be a positive finite number, got {value!r}"
+            )
+        return value
 
     def buy(
         self,
@@ -800,11 +829,14 @@ class SyntiqMT5:
         comment: str = "",
         deviation: int = _DEFAULT_DEVIATION,
         filling: OrderFilling | None = None,
+        max_requote_retries: int = 0,
     ) -> TradeResult:
         """Place a market BUY and return :class:`TradeResult`.
 
         Uses the current ask price from ``symbol_info_tick``, symbol-aware
         volume/price validation, and auto-resolved filling when none is forced.
+        ``max_requote_retries`` (default ``0``) opts into bounded resends on
+        requote/price-changed answers, each with a freshly fetched ask.
         """
         return self._market_deal(
             OrderType.BUY,
@@ -816,6 +848,7 @@ class SyntiqMT5:
             comment=comment,
             deviation=deviation,
             filling=filling,
+            max_requote_retries=max_requote_retries,
         )
 
     def sell(
@@ -829,11 +862,14 @@ class SyntiqMT5:
         comment: str = "",
         deviation: int = _DEFAULT_DEVIATION,
         filling: OrderFilling | None = None,
+        max_requote_retries: int = 0,
     ) -> TradeResult:
         """Place a market SELL and return :class:`TradeResult`.
 
         Uses the current bid price from ``symbol_info_tick``, symbol-aware
         volume/price validation, and auto-resolved filling when none is forced.
+        ``max_requote_retries`` (default ``0``) opts into bounded resends on
+        requote/price-changed answers, each with a freshly fetched bid.
         """
         return self._market_deal(
             OrderType.SELL,
@@ -845,6 +881,7 @@ class SyntiqMT5:
             comment=comment,
             deviation=deviation,
             filling=filling,
+            max_requote_retries=max_requote_retries,
         )
 
     def close_position(
@@ -853,34 +890,47 @@ class SyntiqMT5:
         *,
         deviation: int = _DEFAULT_DEVIATION,
         comment: str = "",
+        max_requote_retries: int = 0,
     ) -> TradeResult:
         """Close an open position by ticket and return :class:`TradeResult`.
 
         Sends an opposing market deal for the full position volume at the
         current market price (bid to close a buy, ask to close a sell).
+        ``max_requote_retries`` (default ``0``) opts into bounded resends on
+        requote/price-changed answers, each with a freshly fetched quote.
         Raises :class:`ValueError` when no open position matches ``ticket``.
         """
+        if max_requote_retries < 0:
+            raise ValueError("max_requote_retries must be non-negative")
         position = self._position_by_ticket(ticket)
         info = self.symbol_info(position.symbol)
-        tick = self.symbol_info_tick(position.symbol)
         close_type = OrderType.SELL if position.is_buy else OrderType.BUY
-        price = tick.bid if position.is_buy else tick.ask
-        request = TradeRequest(
-            action=TradeAction.DEAL,
-            magic=position.magic,
-            symbol=position.symbol,
-            volume=position.volume,
-            price=price,
-            sl=0.0,
-            tp=0.0,
-            deviation=deviation,
-            type=close_type,
-            type_filling=OrderFilling.FOK,
-            position=ticket,
-            comment=comment,
-        )
-        normalized = normalize_trade_request(request, info)
-        return self.order_send(normalized)
+        attempt = 0
+        while True:
+            tick = self.symbol_info_tick(position.symbol)
+            price = tick.bid if position.is_buy else tick.ask
+            request = TradeRequest(
+                action=TradeAction.DEAL,
+                magic=position.magic,
+                symbol=position.symbol,
+                volume=position.volume,
+                price=price,
+                sl=0.0,
+                tp=0.0,
+                deviation=deviation,
+                type=close_type,
+                type_filling=OrderFilling.FOK,
+                position=ticket,
+                comment=comment,
+            )
+            normalized = normalize_trade_request(request, info)
+            result = self.order_send(normalized)
+            if (
+                attempt >= max_requote_retries
+                or result.retcode not in _REQUOTE_RETCODES
+            ):
+                return result
+            attempt += 1
 
     def close_all(
         self,
