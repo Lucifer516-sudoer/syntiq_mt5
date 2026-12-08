@@ -74,7 +74,6 @@ _REQUOTE_RETCODES = frozenset(
 """Broker answers that become valid again with a fresh quote."""
 
 
-
 def _default_chunk_days(timeframe: int) -> int:
     """Sensible default history-chunk width for ``copy_rates_chunked``.
 
