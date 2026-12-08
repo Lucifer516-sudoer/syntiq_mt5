@@ -52,6 +52,26 @@ ModelT = TypeVar("ModelT", bound=MT5Model)
 
 _DEFAULT_DEVIATION = 20
 
+# Broker server-clock fields normalised back to true UTC when ``server_offset``
+# is configured. Seconds fields are shifted by the offset; ``*_msc`` fields by
+# the same offset in milliseconds. Zero means "unset" and is left untouched.
+_BROKER_TIME_FIELDS: dict[type[MT5Model], tuple[str, ...]] = {
+    Position: ("time", "time_update"),
+    Order: ("time_setup", "time_done"),
+    HistoricalOrder: ("time_setup", "time_done"),
+    Deal: ("time",),
+    Candle: ("time",),
+    Tick: ("time",),
+}
+
+_BROKER_TIME_MS_FIELDS: dict[type[MT5Model], tuple[str, ...]] = {
+    Position: ("time_msc", "time_update_msc"),
+    Order: ("time_setup_msc", "time_done_msc"),
+    HistoricalOrder: ("time_setup_msc", "time_done_msc"),
+    Deal: ("time_msc",),
+    Tick: ("time_msc",),
+}
+
 
 class SyntiqMT5:
     """A managed, typed session over the process-global MT5 terminal.
@@ -848,9 +868,37 @@ class SyntiqMT5:
         self, operation: str, model: type[ModelT], value: object
     ) -> ModelT:
         try:
-            return model.model_validate(self._mapping(value))
+            parsed = model.model_validate(self._mapping(value))
         except (TypeError, ValueError, ValidationError) as exc:
             raise self._payload_error(operation, exc) from exc
+        return self._true_utc(parsed)
+
+    def _true_utc(self, model: ModelT) -> ModelT:
+        """Normalise broker server-clock timestamps on a model to true UTC.
+
+        MT5 reports timestamps in the broker's server wall clock encoded as
+        UTC. When :attr:`server_offset` is configured, subtracting it yields
+        true UTC, so ``datetime.now(UTC) - position.time`` measures real elapsed
+        time instead of drifting by the broker offset. With no offset the model
+        is returned unchanged, preserving the pure-UTC contract.
+        """
+        offset = self._server_offset
+        if offset is None:
+            return model
+        seconds = int(offset.total_seconds())
+        milliseconds = seconds * 1000
+        updates: dict[str, object] = {}
+        for field in _BROKER_TIME_FIELDS.get(type(model), ()):
+            value = getattr(model, field, 0)
+            if value:
+                updates[field] = int(value) - seconds
+        for field in _BROKER_TIME_MS_FIELDS.get(type(model), ()):
+            value = getattr(model, field, 0)
+            if value:
+                updates[field] = int(value) - milliseconds
+        if not updates:
+            return model
+        return model.model_copy(update=updates)
 
     def _integer(self, operation: str, *args: object) -> int:
         value = self._call_required(operation, *args)
