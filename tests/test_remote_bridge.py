@@ -1084,3 +1084,126 @@ class TestSyntiqIntegration:
             assert exc_info.value.code == 401
         finally:
             client.close()
+
+
+# ---------------------------------------------------------------------------
+# Task 1 (v0.4.0): backpressure, disconnect safety, deep healthcheck
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def bridge_handle():
+    """Running bridge exposing its server object (for lock backpressure tests)."""
+    from syntiq_mt5.bridge import create_bridge_server  # runtime only
+
+    backend = FakeBackend()
+    server = create_bridge_server(
+        "127.0.0.1", 0, token="test-secret", backend=backend, lock_timeout=0.2
+    )
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    port = server.server_address[1]
+    _wait_for_health(port)
+    try:
+        yield SimpleNamespace(port=port, backend=backend, server=server)
+    finally:
+        try:
+            server.shutdown()
+        finally:
+            server.server_close()
+
+
+class TestBridgeBackpressure:
+    """Task 1: bounded lock + disconnect safety + deep health."""
+
+    def test_server_flags_and_socket_timeout(self):
+        from syntiq_mt5.bridge import _BridgeHandler, create_bridge_server
+
+        server = create_bridge_server(
+            "127.0.0.1", 0, token="test-secret", backend=FakeBackend()
+        )
+        try:
+            assert server.daemon_threads is True
+            assert server.allow_reuse_address is True
+            assert _BridgeHandler.timeout == 30.0
+            assert server.lock_timeout == 5.0
+        finally:
+            server.server_close()
+
+    def test_lock_timeout_returns_503_without_running_backend(self, bridge_handle):
+        handle = bridge_handle
+        calls: list[str] = []
+
+        def version() -> tuple[int, int, str]:
+            calls.append("version")
+            return (0, 4000, "x")
+
+        handle.backend._ops["version"] = version
+        assert handle.server.lock.acquire(timeout=1.0)
+        try:
+            status, body = _post(
+                handle.port,
+                body={"operation": "version", "args": [], "kwargs": {}},
+                token="test-secret",
+            )
+        finally:
+            handle.server.lock.release()
+
+        assert status == 503
+        assert body == {"error": "bridge_busy"}
+        assert calls == [], "backend must not run when the lock timed out"
+
+    def test_client_disconnect_mid_write_does_not_crash_server(self, bridge_handle):
+        import socket as socket_module
+        import struct as struct_module
+
+        handle = bridge_handle
+        handle.backend._ops["version"] = lambda: (0, 4000, "x" * 8_000_000)
+        body = json.dumps({"operation": "version", "args": [], "kwargs": {}}).encode(
+            "utf-8"
+        )
+        request = (
+            b"POST /call HTTP/1.1\r\n"
+            b"Host: 127.0.0.1\r\n"
+            b"Authorization: Bearer test-secret\r\n"
+            b"Content-Type: application/json\r\n"
+            b"Content-Length: " + str(len(body)).encode() + b"\r\n\r\n" + body
+        )
+
+        sock = socket_module.create_connection(("127.0.0.1", handle.port), timeout=2)
+        # Force an RST on close so the in-flight write fails immediately.
+        sock.setsockopt(
+            socket_module.SOL_SOCKET,
+            socket_module.SO_LINGER,
+            struct_module.pack("ii", 1, 0),
+        )
+        sock.sendall(request)
+        sock.close()
+
+        time.sleep(0.1)
+        status, health = _get(handle.port)
+        assert status == 200
+        assert health == {"status": "ok"}
+
+    def test_deep_health_reports_connected_terminal(self, bridge_handle):
+        handle = bridge_handle
+        handle.backend._ops["terminal_info"] = lambda: SimpleNamespace(connected=True)
+        status, body = _get(handle.port, "/health?deep=1")
+        assert status == 200
+        assert body == {"status": "ok", "terminal_connected": True}
+
+    def test_deep_health_reports_unavailable_terminal(self, bridge_handle):
+        handle = bridge_handle
+
+        def explode() -> object:
+            raise RuntimeError("terminal unavailable")
+
+        handle.backend._ops["terminal_info"] = explode
+        status, body = _get(handle.port, "/health?deep=1")
+        assert status == 200
+        assert body == {"status": "ok", "terminal_connected": False}
+
+    def test_default_health_stays_minimal(self, bridge_handle):
+        status, body = _get(bridge_handle.port, "/health")
+        assert status == 200
+        assert body == {"status": "ok"}

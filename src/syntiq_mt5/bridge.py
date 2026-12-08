@@ -33,11 +33,22 @@ from __future__ import annotations
 import hmac
 import json
 import threading
+from collections.abc import Mapping
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib import import_module
 from typing import Any, cast
+from urllib.parse import parse_qs, urlsplit
 
 from syntiq_mt5._internal.codec import decode, encode
+
+DEFAULT_LOCK_TIMEOUT = 5.0
+"""Seconds a request waits for the terminal lock before returning ``503``."""
+
+_CONNECTION_TIMEOUT = 30.0
+"""Per-connection socket timeout; stalled clients cannot pin a thread forever."""
+
+_DEEP_HEALTH_TIMEOUT = 1.0
+"""Upper bound on the deep health probe's wait for the terminal lock."""
 
 __all__ = ["ALLOWED_OPS", "create_bridge_server", "main"]
 
@@ -85,18 +96,26 @@ ALLOWED_OPS = frozenset(
 class _BridgeServer(ThreadingHTTPServer):
     """ThreadingHTTPServer with typed bridge state shared with the handler."""
 
+    daemon_threads = True
+    allow_reuse_address = True
+
     token: str
     backend: Any
     lock: threading.RLock
+    lock_timeout: float
 
 
 class _BridgeHandler(BaseHTTPRequestHandler):
     """HTTP handler for the bridge.
 
-    Server attributes: ``token``, ``backend``, ``lock``.
+    Server attributes: ``token``, ``backend``, ``lock``, ``lock_timeout``.
     """
 
     protocol_version = "HTTP/1.1"
+
+    # ``StreamRequestHandler`` applies this as the accepted-socket timeout, so
+    # a half-open or stalled client is dropped instead of holding a thread.
+    timeout = _CONNECTION_TIMEOUT
 
     def log_message(self, format: str, *args: object) -> None:
         """Silence default request logging (noise reduction + slight security)."""
@@ -104,12 +123,21 @@ class _BridgeHandler(BaseHTTPRequestHandler):
     # -- low-level response helpers -------------------------------------
 
     def _send_json(self, status: int, body: dict[str, object]) -> None:
+        """Write a JSON response, swallowing disconnects.
+
+        A client that times out or resets mid-response must never produce a
+        ``BrokenPipeError`` traceback (Windows reports it as ``WinError 10054``)
+        or kill the handler thread.
+        """
         payload = json.dumps(body).encode("utf-8")
-        self.send_response(status)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(payload)))
-        self.end_headers()
-        self.wfile.write(payload)
+        try:
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            return
 
     def _read_body(self) -> bytes:
         length = int(self.headers.get("Content-Length", 0) or 0)
@@ -132,10 +160,32 @@ class _BridgeHandler(BaseHTTPRequestHandler):
     # -- routes ----------------------------------------------------------
 
     def do_GET(self) -> None:
-        if self.path == "/health":
-            self._send_json(200, {"status": "ok"})
-        else:
+        parsed = urlsplit(self.path)
+        if parsed.path != "/health":
             self._error(400, 400, f"unknown route: {self.path}")
+            return
+        params = parse_qs(parsed.query)
+        deep = params.get("deep", ["0"])[0].lower() in {"1", "true", "yes"}
+        if not deep:
+            self._send_json(200, {"status": "ok"})
+            return
+        self._send_json(
+            200, {"status": "ok", "terminal_connected": self._terminal_connected()}
+        )
+
+    def _terminal_connected(self) -> bool:
+        """Probe ``terminal_info()`` under a short, bounded lock wait."""
+        server = cast(_BridgeServer, self.server)
+        wait = min(server.lock_timeout, _DEEP_HEALTH_TIMEOUT)
+        if not server.lock.acquire(timeout=wait):
+            return False
+        try:
+            info = server.backend.terminal_info()
+        except Exception:
+            return False
+        finally:
+            server.lock.release()
+        return _is_connected(info)
 
     def do_POST(self) -> None:
         if self.path != "/call":
@@ -183,12 +233,19 @@ class _BridgeHandler(BaseHTTPRequestHandler):
         server = cast(_BridgeServer, self.server)
         backend: Any = server.backend
         lock: threading.RLock = server.lock
+        lock_timeout: float = server.lock_timeout
 
+        # Bounded backpressure: never queue an operation behind a slow one.
+        # Rejecting before the backend runs avoids stale "zombie" executions
+        # (for example a delayed ``order_send``) landing after the client gave
+        # up, and keeps the caller's retry policy in charge.
+        if not lock.acquire(timeout=lock_timeout):
+            self._send_json(503, {"error": "bridge_busy"})
+            return
         try:
-            with lock:
-                function = getattr(backend, operation)
-                result = function(*decoded_args, **decoded_kwargs)
-                code, message = backend.last_error()
+            function = getattr(backend, operation)
+            result = function(*decoded_args, **decoded_kwargs)
+            code, message = backend.last_error()
         except Exception as exc:
             self._error(
                 500,
@@ -196,6 +253,8 @@ class _BridgeHandler(BaseHTTPRequestHandler):
                 f"backend {operation} raised {type(exc).__name__}: {exc}",
             )
             return
+        finally:
+            lock.release()
 
         self._send_json(
             200,
@@ -206,12 +265,27 @@ class _BridgeHandler(BaseHTTPRequestHandler):
         )
 
 
+def _is_connected(info: object) -> bool:
+    """Read the ``connected`` flag from a terminal-info record, tolerantly."""
+    if info is None:
+        return False
+    if isinstance(info, dict):
+        return bool(info.get("connected", False))
+    if hasattr(info, "connected"):
+        return bool(cast(Any, info).connected)
+    as_dict = getattr(info, "_asdict", None)
+    if callable(as_dict):
+        return bool(cast(Mapping[str, object], as_dict()).get("connected", False))
+    return False
+
+
 def create_bridge_server(
     host: str,
     port: int,
     *,
     token: str,
     backend: Any | None = None,
+    lock_timeout: float = DEFAULT_LOCK_TIMEOUT,
 ) -> ThreadingHTTPServer:
     """Create (but do not start) a bridge server bound to ``host:port``.
 
@@ -222,6 +296,10 @@ def create_bridge_server(
         backend: Optional MT5-compatible module. Defaults to the real
             ``MetaTrader5`` module, resolved lazily inside this factory (never
             at module import) so the bridge imports on any platform.
+        lock_timeout: Seconds a request waits for the terminal lock before
+            answering ``503 {"error": "bridge_busy"}``. Rejection happens
+            before the backend is invoked, so no operation runs after the
+            client has given up.
 
     Returns:
         A configured :class:`_BridgeServer`. Call ``serve_forever()``
@@ -234,6 +312,7 @@ def create_bridge_server(
     server.token = token
     server.backend = backend
     server.lock = threading.RLock()
+    server.lock_timeout = lock_timeout
     return server
 
 
@@ -241,7 +320,8 @@ def main() -> None:
     """CLI entry point for ``syntiq-mt5-bridge``.
 
     Reads ``SYNTIQ_BRIDGE_HOST`` (default ``127.0.0.1``),
-    ``SYNTIQ_BRIDGE_PORT`` (default ``8765``), and
+    ``SYNTIQ_BRIDGE_PORT`` (default ``8765``),
+    ``SYNTIQ_BRIDGE_LOCK_TIMEOUT`` (default ``5.0`` seconds), and
     ``SYNTIQ_BRIDGE_TOKEN`` (required).  Fails fast on startup if the token is
     missing or empty, before binding any port.
     """
@@ -250,6 +330,9 @@ def main() -> None:
 
     host = os.environ.get("SYNTIQ_BRIDGE_HOST", "127.0.0.1")
     port = int(os.environ.get("SYNTIQ_BRIDGE_PORT", "8765"))
+    lock_timeout = float(
+        os.environ.get("SYNTIQ_BRIDGE_LOCK_TIMEOUT", str(DEFAULT_LOCK_TIMEOUT))
+    )
     token = os.environ.get("SYNTIQ_BRIDGE_TOKEN", "")
 
     if not token:
@@ -258,7 +341,7 @@ def main() -> None:
         )
         raise SystemExit(1)
 
-    server = create_bridge_server(host, port, token=token)
+    server = create_bridge_server(host, port, token=token, lock_timeout=lock_timeout)
     print(
         f"syntiq-mt5-bridge listening on {host}:{port} (token configured)",
         file=sys.stderr,
