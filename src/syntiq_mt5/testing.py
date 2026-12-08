@@ -314,6 +314,10 @@ class InMemoryAdapter:
             return tuple(p.model_dump() for p in self._positions)
         if operation == "symbol_info":
             return self._symbols[args[0]].model_dump()
+        if operation == "symbols_get":
+            return tuple(s.model_dump() for s in self._symbols.values())
+        if operation == "symbol_select":
+            return True
         if operation == "symbol_info_tick":
             return self._ticks[args[0]].model_dump()
         if operation == "order_send":

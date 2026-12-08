@@ -15,6 +15,7 @@ from typing import Any, TypeVar, cast
 
 from pydantic import ValidationError
 
+from syntiq_mt5 import constants
 from syntiq_mt5._internal.model import MT5Model
 from syntiq_mt5._internal.native import DEFAULT_ADAPTER
 from syntiq_mt5._internal.trading import (
@@ -59,6 +60,25 @@ _IPC_LOSS_CODES = frozenset({-10004, -10005})
 # Operations that must never be replayed: writes are non-idempotent, and
 # lifecycle/auth calls would recurse into the reconnect path itself.
 _NEVER_RETRY_OPS = frozenset({"initialize", "shutdown", "login", "order_send"})
+
+_SYMBOL_NOT_FOUND = 4301
+"""MT5 error code used when a symbol cannot be resolved."""
+
+
+def _default_chunk_days(timeframe: int) -> int:
+    """Sensible default history-chunk width for ``copy_rates_chunked``.
+
+    Keeps every request's payload modest while still making one round-trip per
+    week or month of low-timeframe data.
+    """
+    if timeframe == constants.TIMEFRAME_M1:
+        return 3
+    if timeframe <= constants.TIMEFRAME_M15:
+        return 14
+    if timeframe <= constants.TIMEFRAME_H4:
+        return 60
+    return 365
+
 
 # Broker server-clock fields normalised back to true UTC when ``server_offset``
 # is configured. Seconds fields are shifted by the offset; ``*_msc`` fields by
@@ -325,6 +345,52 @@ class SyntiqMT5:
         """Return the complete terminal specification for ``symbol``."""
         return self._model("symbol_info", SymbolInfo, symbol)
 
+    def resolve_symbol(self, base: str, *, select: bool = True) -> str:
+        """Resolve a base instrument name to the broker's exact symbol name.
+
+        Brokers suffix instruments unpredictably (``EURUSD.ecn``,
+        ``EURUSD.r``, ``EURUSDm``). This method preserves ``base`` exactly when
+        the terminal already knows that name; otherwise it looks for a unique
+        case-insensitive prefix match among the terminal's symbols.
+
+        Args:
+            base: Base instrument name, for example ``"EURUSD"``.
+            select: Add the resolved symbol to Market Watch. Defaults to
+                ``True``.
+
+        Returns:
+            The exact broker symbol name.
+
+        Raises:
+            MT5CallError: If no symbol matches, or more than one prefix match
+                exists (ambiguous). Pass the broker's exact name in that case.
+        """
+        names = tuple(info.name for info in self.symbols_get())
+        resolved = base if base in names else self._match_symbol(base, names)
+        if select:
+            self.symbol_select(resolved, True)
+        return resolved
+
+    @staticmethod
+    def _match_symbol(base: str, names: tuple[str, ...]) -> str:
+        """Return the unique case-insensitive match for ``base``."""
+        lowered = base.lower()
+        for name in names:
+            if name.lower() == lowered:
+                return name
+        matches = sorted(name for name in names if name.lower().startswith(lowered))
+        if not matches:
+            raise MT5CallError(
+                "resolve_symbol", _SYMBOL_NOT_FOUND, f"no symbol matches {base!r}"
+            )
+        if len(matches) > 1:
+            raise MT5CallError(
+                "resolve_symbol",
+                _SYMBOL_NOT_FOUND,
+                f"ambiguous symbol {base!r}; matches: {', '.join(matches)}",
+            )
+        return matches[0]
+
     def symbol_info_tick(self, symbol: str) -> SymbolTick:
         """Return the latest quote tick for ``symbol``."""
         return self._model("symbol_info_tick", SymbolTick, symbol)
@@ -466,6 +532,55 @@ class SyntiqMT5:
         start, end = self._server_range(date_from, date_to)
         rows = self._rows("copy_rates_range", symbol, timeframe, start, end)
         return tuple(self._parse_model("copy_rates_range", Candle, row) for row in rows)
+
+    def copy_rates_chunked(
+        self,
+        symbol: str,
+        timeframe: int,
+        date_from: datetime,
+        date_to: datetime,
+        *,
+        chunk_days: int | None = None,
+    ) -> tuple[Candle, ...]:
+        """Return a long history range by fetching it in sequential chunks.
+
+        Large single ``copy_rates_range`` requests can time out or memory-spike
+        the terminal. This helper slices the range into ``chunk_days`` windows,
+        tolerates empty weekend/holiday windows, deduplicates bars that appear
+        on overlapping boundaries, and returns one sorted tuple.
+
+        Args:
+            symbol: Broker-defined instrument name.
+            timeframe: One of the exported ``TIMEFRAME_*`` constants.
+            date_from: Inclusive start of the range, timezone-aware UTC.
+            date_to: Inclusive end of the range, timezone-aware UTC.
+            chunk_days: Window width in days. ``None`` selects a sensible
+                default: 3 for M1, 14 for M2-M15, 60 for M30-H4, 365 for D1+.
+
+        Returns:
+            Chronologically sorted, timestamp-deduplicated candles. Empty when
+            the whole range has no data.
+
+        Raises:
+            ValueError: If a boundary is naive, ``date_from`` follows
+                ``date_to``, or ``chunk_days`` is not positive.
+        """
+        start, end = self._range(date_from, date_to)
+        days = _default_chunk_days(timeframe) if chunk_days is None else chunk_days
+        if days <= 0:
+            raise ValueError("chunk_days must be greater than zero")
+        step = timedelta(days=days)
+        cursor = start.replace(microsecond=0)
+        limit = end.replace(microsecond=0)
+        merged: dict[int, Candle] = {}
+        while True:
+            window_end = min(cursor + step, limit)
+            for candle in self.copy_rates_range(symbol, timeframe, cursor, window_end):
+                merged.setdefault(candle.time, candle)
+            if window_end >= limit:
+                break
+            cursor = window_end
+        return tuple(merged[stamp] for stamp in sorted(merged))
 
     def copy_ticks_from(
         self,
