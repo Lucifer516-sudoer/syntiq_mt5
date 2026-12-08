@@ -302,6 +302,8 @@ class InMemoryAdapter:
             return True
         if operation == "shutdown":
             return None
+        if operation == "login":
+            return True
         if operation == "version":
             return (0, 4000, "2026.01.01")
         if operation == "account_info":

@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from datetime import UTC, datetime, timedelta
 from threading import Lock
 from typing import Any, TypeVar, cast
@@ -23,12 +23,13 @@ from syntiq_mt5._internal.trading import (
     validate_request_finiteness,
 )
 from syntiq_mt5.account.models import AccountInfo
-from syntiq_mt5.adapter import MT5Adapter
+from syntiq_mt5.adapter import AdapterReply, MT5Adapter
 from syntiq_mt5.connection.models import LoginCredential
 from syntiq_mt5.enums import OrderFilling, OrderType, TradeAction
 from syntiq_mt5.errors import (
     ErrorInfo,
     MT5CallError,
+    MT5Error,
     MT5PayloadError,
     MT5PlatformError,
     MT5StateError,
@@ -51,6 +52,13 @@ from syntiq_mt5.ticks.models import Tick
 ModelT = TypeVar("ModelT", bound=MT5Model)
 
 _DEFAULT_DEVIATION = 20
+
+# IPC-loss codes where an opt-in reconnect may transparently recover a read.
+_IPC_LOSS_CODES = frozenset({-10004, -10005})
+
+# Operations that must never be replayed: writes are non-idempotent, and
+# lifecycle/auth calls would recurse into the reconnect path itself.
+_NEVER_RETRY_OPS = frozenset({"initialize", "shutdown", "login", "order_send"})
 
 # Broker server-clock fields normalised back to true UTC when ``server_offset``
 # is configured. Seconds fields are shifted by the offset; ``*_msc`` fields by
@@ -96,6 +104,8 @@ class SyntiqMT5:
         *,
         adapter: MT5Adapter | None = None,
         server_offset: timedelta | None = None,
+        auto_reconnect: bool = False,
+        reconnect_attempts: int = 1,
     ) -> None:
         """Create a session without connecting until ``initialize`` or entry.
 
@@ -106,15 +116,31 @@ class SyntiqMT5:
                 MT5 stores bar/tick timestamps in the broker's server wall
                 clock encoded as UTC (for example UTC+2 or UTC+3). Pass the
                 offset so true-UTC inputs are shifted to server time before
-                crossing the adapter seam. ``None`` (the default) preserves
+                crossing the adapter seam, and so returned timestamps are
+                normalised back to true UTC. ``None`` (the default) preserves
                 the current pure-UTC behaviour exactly.
+            auto_reconnect: When true, a read-only operation that fails with
+                ``-10004`` (no IPC connection) or ``-10005`` (IPC timeout)
+                reconnects and retries once instead of failing. Mutating
+                operations (``order_send`` and every helper built on it) are
+                never replayed. Defaults to ``False``.
+            reconnect_attempts: Reconnect cycles attempted for a recoverable
+                read failure when ``auto_reconnect`` is enabled. Must be
+                non-negative.
+
+        Raises:
+            ValueError: If ``reconnect_attempts`` is negative.
 
         """
+        if reconnect_attempts < 0:
+            raise ValueError("reconnect_attempts must be non-negative")
         self._credentials = credentials
         self._adapter = adapter or DEFAULT_ADAPTER
         self._active = False
         self._owns_lease = False
         self._server_offset = server_offset
+        self._auto_reconnect = auto_reconnect
+        self._reconnect_attempts = reconnect_attempts
         self._symbol_cache: dict[str, tuple[int, float]] = {}
         self._last_error = ErrorInfo(code=1, message="Success")
 
@@ -829,10 +855,61 @@ class SyntiqMT5:
             self._require_active(operation)
         raw = self._adapter.call(operation, *args, **kwargs)
         self._last_error = raw.error
-        if raw.failed:
-            error_type = MT5PlatformError if raw.platform_unavailable else MT5CallError
-            raise error_type(operation, raw.error.code, raw.error.message)
-        return raw.data
+        if not raw.failed:
+            return raw.data
+        error = self._adapter_error(operation, raw)
+        if self._can_reconnect(operation, raw):
+            return self._retry_after_reconnect(operation, args, kwargs, error)
+        raise error
+
+    @staticmethod
+    def _adapter_error(operation: str, raw: AdapterReply) -> MT5Error:
+        error_type = MT5PlatformError if raw.platform_unavailable else MT5CallError
+        return error_type(operation, raw.error.code, raw.error.message)
+
+    def _can_reconnect(self, operation: str, raw: AdapterReply) -> bool:
+        """Whether an IPC-loss failure on ``operation`` may be recovered."""
+        return (
+            self._auto_reconnect
+            and not raw.platform_unavailable
+            and raw.error.code in _IPC_LOSS_CODES
+            and operation not in _NEVER_RETRY_OPS
+        )
+
+    def _retry_after_reconnect(
+        self,
+        operation: str,
+        args: tuple[object, ...],
+        kwargs: dict[str, object],
+        error: MT5Error,
+    ) -> Any:
+        """Reconnect, then replay a read-only operation.
+
+        Mutating operations never reach this method: :data:`_NEVER_RETRY_OPS`
+        keeps ``order_send`` at-most-once so a lost IPC connection cannot
+        double-fill a position. Callers reconcile writes explicitly.
+        """
+        attempts = max(1, self._reconnect_attempts)
+        for _ in range(attempts):
+            self._reconnect()
+            raw = self._adapter.call(operation, *args, **kwargs)
+            self._last_error = raw.error
+            if not raw.failed:
+                return raw.data
+            error = self._adapter_error(operation, raw)
+            if raw.platform_unavailable or raw.error.code not in _IPC_LOSS_CODES:
+                break
+        raise error
+
+    def _reconnect(self) -> None:
+        """Tear down and re-establish the process-global terminal session."""
+        credentials = self._credentials
+        # Shutdown is best-effort: the connection is already broken.
+        with suppress(MT5Error):
+            self.shutdown()
+        self.initialize()
+        if credentials is not None:
+            self.login(credentials)
 
     def _call_required(self, operation: str, *args: object, **kwargs: object) -> Any:
         value = self._call(operation, *args, **kwargs)
