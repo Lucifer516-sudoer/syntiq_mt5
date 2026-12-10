@@ -4,6 +4,7 @@
 from syntiq_mt5 import constants
 from syntiq_mt5.account.models import AccountInfo
 from syntiq_mt5.adapter import AdapterReply, IdempotentAdapter, MT5Adapter
+from syntiq_mt5.columnar import CandleColumns, TickColumns
 from syntiq_mt5.connection.models import LoginCredential
 from syntiq_mt5.enums import (
     BookType,
@@ -53,6 +54,7 @@ __all__ = [
     "BookEntry",
     "BookType",
     "Candle",
+    "CandleColumns",
     "Deal",
     "DealEntry",
     "DealReason",
@@ -85,6 +87,7 @@ __all__ = [
     "SyntiqMT5",
     "TerminalInfo",
     "Tick",
+    "TickColumns",
     "TradeAction",
     "TradeCheckResult",
     "TradeRequest",

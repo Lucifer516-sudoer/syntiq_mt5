@@ -37,6 +37,7 @@ from syntiq_mt5._internal.trading import (
 )
 from syntiq_mt5.account.models import AccountInfo
 from syntiq_mt5.adapter import AdapterReply, IdempotentAdapter, MT5Adapter
+from syntiq_mt5.columnar import CandleColumns, TickColumns
 from syntiq_mt5.connection.models import LoginCredential
 from syntiq_mt5.enums import OrderFilling, OrderState, OrderType, TradeAction
 from syntiq_mt5.errors import (
@@ -741,6 +742,138 @@ class SyntiqMT5:
         start, end = self._server_range(date_from, date_to)
         rows = self._rows("copy_ticks_range", symbol, start, end, flags)
         return tuple(self._parse_model("copy_ticks_range", Tick, row) for row in rows)
+
+    def candles_columnar(
+        self,
+        symbol: str,
+        timeframe: int,
+        count: int,
+        *,
+        include_current: bool = False,
+    ) -> CandleColumns:
+        """Return recent candles as contiguous columns instead of models.
+
+        Same validation and broker-clock normalisation as :meth:`candles`,
+        but the raw adapter payload is copied straight into columnar buffers:
+        no per-row ``Candle`` models are built. Use this path for bulk
+        history on memory-constrained hosts.
+
+        Raises:
+            ValueError: If ``count`` is not positive.
+            MT5PayloadError: If the terminal payload is malformed.
+        """
+        if count <= 0:
+            raise ValueError("count must be greater than zero")
+        start_pos = 0 if include_current else 1
+        return self._candle_columns(
+            "copy_rates_from_pos", symbol, timeframe, start_pos, count
+        )
+
+    def copy_rates_from_columnar(
+        self,
+        symbol: str,
+        timeframe: int,
+        date_from: datetime,
+        count: int,
+    ) -> CandleColumns:
+        """Return up to ``count`` bars as columns at or before a UTC instant.
+
+        Boundary conversion and validation match :meth:`copy_rates_from`.
+
+        Raises:
+            ValueError: If the datetime is naive or ``count`` is not positive.
+            MT5PayloadError: If the terminal payload is malformed.
+        """
+        if count <= 0:
+            raise ValueError("count must be greater than zero")
+        return self._candle_columns(
+            "copy_rates_from",
+            symbol,
+            timeframe,
+            self._server_utc(date_from),
+            count,
+        )
+
+    def copy_rates_range_columnar(
+        self,
+        symbol: str,
+        timeframe: int,
+        date_from: datetime,
+        date_to: datetime,
+    ) -> CandleColumns:
+        """Return candles in an inclusive UTC range as contiguous columns.
+
+        Boundary conversion and validation match :meth:`copy_rates_range`.
+
+        Raises:
+            MT5PayloadError: If the terminal payload is malformed.
+        """
+        start, end = self._server_range(date_from, date_to)
+        return self._candle_columns("copy_rates_range", symbol, timeframe, start, end)
+
+    def copy_ticks_from_columnar(
+        self,
+        symbol: str,
+        date_from: datetime,
+        count: int,
+        flags: int,
+    ) -> TickColumns:
+        """Return up to ``count`` ticks as columns from a UTC instant.
+
+        Boundary conversion and validation match :meth:`copy_ticks_from`.
+
+        Raises:
+            ValueError: If the datetime is naive or ``count`` is not positive.
+            MT5PayloadError: If the terminal payload is malformed.
+        """
+        if count <= 0:
+            raise ValueError("count must be greater than zero")
+        return self._tick_columns(
+            "copy_ticks_from",
+            symbol,
+            self._server_utc(date_from),
+            count,
+            flags,
+        )
+
+    def copy_ticks_range_columnar(
+        self,
+        symbol: str,
+        date_from: datetime,
+        date_to: datetime,
+        flags: int,
+    ) -> TickColumns:
+        """Return ticks within a UTC range as contiguous columns.
+
+        Boundary conversion and validation match :meth:`copy_ticks_range`.
+
+        Raises:
+            MT5PayloadError: If the terminal payload is malformed.
+        """
+        start, end = self._server_range(date_from, date_to)
+        return self._tick_columns("copy_ticks_range", symbol, start, end, flags)
+
+    def _candle_columns(self, operation: str, *args: object) -> CandleColumns:
+        data = self._call_required(operation, *args)
+        clock = self._clock
+        try:
+            return CandleColumns._from_raw(
+                data, to_utc=clock.to_utc if clock is not None else None
+            )
+        except (KeyError, OverflowError, TypeError, ValueError) as exc:
+            raise self._payload_error(operation, exc) from exc
+
+    def _tick_columns(self, operation: str, *args: object) -> TickColumns:
+        data = self._call_required(operation, *args)
+        clock = self._clock
+        try:
+            return TickColumns._from_raw(
+                data,
+                to_utc=clock.to_utc if clock is not None else None,
+                to_utc_ms=clock.to_utc_ms if clock is not None else None,
+            )
+        except (KeyError, OverflowError, TypeError, ValueError) as exc:
+            raise self._payload_error(operation, exc) from exc
 
     def market_book_add(self, symbol: str) -> None:
         """Subscribe the terminal to market-depth updates for ``symbol``."""
