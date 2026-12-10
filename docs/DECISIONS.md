@@ -110,7 +110,13 @@ or not the libraries are present.
 dtype / DataFrame / Table return shapes) and import their library lazily
 inside the method. `mypy.ini` gains per-module
 `ignore_missing_imports = True` overrides for `numpy.*`, `pandas.*`,
-`polars.*`, and `pyarrow.*`.
+`polars.*`, and `pyarrow.*`. The libraries are loaded with
+`importlib.import_module` rather than static imports: on Windows CI NumPy
+2.5 (transitive via MetaTrader5) is installed, and its stubs use PEP 695
+`type` statements that this package's `python_version = 3.11` target
+cannot parse — and no per-module mypy option (`follow_imports`,
+`ignore_errors`, `exclude`) prevents mypy from parsing a statically
+imported stub, so the imports are simply never static.
 
 **Rejected alternative.** `# type: ignore[import-not-found]` on the lazy
 imports: under strict mode's unused-ignore checking it fails on Windows,

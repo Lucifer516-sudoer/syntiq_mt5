@@ -15,6 +15,7 @@ the corresponding ``to_*`` exporter only.
 
 from __future__ import annotations
 
+import importlib
 import sys
 from array import array as _array
 from collections.abc import Callable, Iterable, Mapping
@@ -67,6 +68,23 @@ def _import_error(module: str, extra: str) -> ImportError:
         else f"{module} is required for this export but is not installed; "
         f"install it with: pip install {module}"
     )
+
+
+def _load_optional(module: str, extra: str) -> Any:
+    """Import an optional exporter library by name, with an install hint.
+
+    Loaded via :mod:`importlib` rather than a static ``import`` so type
+    checkers never parse the library's own stubs: NumPy 2.5 stubs use
+    PEP 695 ``type`` statements that this package's Python 3.11 mypy
+    target rejects whenever NumPy happens to be installed.
+
+    Raises:
+        ImportError: If the library is not installed.
+    """
+    try:
+        return importlib.import_module(module)
+    except ImportError as exc:
+        raise _import_error(module, extra) from exc
 
 
 def _check_lengths(buffers: Mapping[str, _array[Any]]) -> int:
@@ -415,10 +433,7 @@ class CandleColumns:
         Raises:
             ImportError: If NumPy is not installed.
         """
-        try:
-            import numpy as np
-        except ImportError as exc:
-            raise _import_error("numpy", "columnar") from exc
+        np = _load_optional("numpy", "columnar")
         result = np.empty(len(self), dtype=CANDLE_DTYPE)
         result["time"] = np.frombuffer(self._time, dtype="<i8")
         result["open"] = np.frombuffer(self._open, dtype="<f8")
@@ -436,10 +451,7 @@ class CandleColumns:
         Raises:
             ImportError: If pandas (or NumPy) is not installed.
         """
-        try:
-            import pandas as pd
-        except ImportError as exc:
-            raise _import_error("pandas", "pandas") from exc
+        pd = _load_optional("pandas", "pandas")
         return pd.DataFrame(self.to_numpy())
 
     def to_polars(self) -> Any:
@@ -452,12 +464,9 @@ class CandleColumns:
         Raises:
             ImportError: If Polars is not installed.
         """
+        pl = _load_optional("polars", "polars")
         try:
-            import polars as pl
-        except ImportError as exc:
-            raise _import_error("polars", "polars") from exc
-        try:
-            import numpy as np
+            np = _load_optional("numpy", "columnar")
         except ImportError:
             columns = {
                 "time": self._time,
@@ -488,10 +497,7 @@ class CandleColumns:
         Raises:
             ImportError: If PyArrow is not installed.
         """
-        try:
-            import pyarrow as pa
-        except ImportError as exc:
-            raise _import_error("pyarrow", "pyarrow") from exc
+        pa = _load_optional("pyarrow", "pyarrow")
         return pa.table(
             {
                 "time": pa.array(self._time),
@@ -726,10 +732,7 @@ class TickColumns:
         Raises:
             ImportError: If NumPy is not installed.
         """
-        try:
-            import numpy as np
-        except ImportError as exc:
-            raise _import_error("numpy", "columnar") from exc
+        np = _load_optional("numpy", "columnar")
         result = np.empty(len(self), dtype=TICK_DTYPE)
         result["time"] = np.frombuffer(self._time, dtype="<i8")
         result["bid"] = np.frombuffer(self._bid, dtype="<f8")
@@ -747,10 +750,7 @@ class TickColumns:
         Raises:
             ImportError: If pandas (or NumPy) is not installed.
         """
-        try:
-            import pandas as pd
-        except ImportError as exc:
-            raise _import_error("pandas", "pandas") from exc
+        pd = _load_optional("pandas", "pandas")
         return pd.DataFrame(self.to_numpy())
 
     def to_polars(self) -> Any:
@@ -763,12 +763,9 @@ class TickColumns:
         Raises:
             ImportError: If Polars is not installed.
         """
+        pl = _load_optional("polars", "polars")
         try:
-            import polars as pl
-        except ImportError as exc:
-            raise _import_error("polars", "polars") from exc
-        try:
-            import numpy as np
+            np = _load_optional("numpy", "columnar")
         except ImportError:
             columns = {
                 "time": self._time,
@@ -799,10 +796,7 @@ class TickColumns:
         Raises:
             ImportError: If PyArrow is not installed.
         """
-        try:
-            import pyarrow as pa
-        except ImportError as exc:
-            raise _import_error("pyarrow", "pyarrow") from exc
+        pa = _load_optional("pyarrow", "pyarrow")
         return pa.table(
             {
                 "time": pa.array(self._time),
