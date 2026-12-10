@@ -22,6 +22,7 @@ classifiers = [
 dependencies = [
   "MetaTrader5>=5.0.5735; sys_platform == 'win32'",
   "pydantic>=2.12,<3",
+  "tzdata>=2024.1; sys_platform == 'win32'",
 ]
 
 [project.optional-dependencies]

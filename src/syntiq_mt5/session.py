@@ -12,10 +12,17 @@ from contextlib import contextmanager, suppress
 from datetime import UTC, datetime, timedelta
 from threading import Lock
 from typing import Any, TypeVar, cast
+from zoneinfo import ZoneInfo
 
 from pydantic import ValidationError
 
 from syntiq_mt5 import constants
+from syntiq_mt5._internal.clock import (
+    BrokerClock,
+    FixedOffsetClock,
+    ZoneClock,
+    make_clock,
+)
 from syntiq_mt5._internal.model import MT5Model
 from syntiq_mt5._internal.native import DEFAULT_ADAPTER
 from syntiq_mt5._internal.trading import (
@@ -89,9 +96,10 @@ def _default_chunk_days(timeframe: int) -> int:
     return 365
 
 
-# Broker server-clock fields normalised back to true UTC when ``server_offset``
-# is configured. Seconds fields are shifted by the offset; ``*_msc`` fields by
-# the same offset in milliseconds. Zero means "unset" and is left untouched.
+# Broker server-clock fields normalised back to true UTC when a broker clock
+# is configured. Each field is converted with the offset in effect at that
+# timestamp. Zero means "unset" and is left untouched. ``SymbolTick`` is
+# deliberately absent: it stays raw as the clock probe.
 _BROKER_TIME_FIELDS: dict[type[MT5Model], tuple[str, ...]] = {
     Position: ("time", "time_update"),
     Order: ("time_setup", "time_done"),
@@ -133,6 +141,7 @@ class SyntiqMT5:
         *,
         adapter: MT5Adapter | None = None,
         server_offset: timedelta | None = None,
+        server_timezone: str | ZoneInfo | None = None,
         auto_reconnect: bool = False,
         reconnect_attempts: int = 1,
     ) -> None:
@@ -147,7 +156,16 @@ class SyntiqMT5:
                 offset so true-UTC inputs are shifted to server time before
                 crossing the adapter seam, and so returned timestamps are
                 normalised back to true UTC. ``None`` (the default) preserves
-                the current pure-UTC behaviour exactly.
+                the current pure-UTC behaviour exactly. A fixed offset cannot
+                follow DST transitions; use ``server_timezone`` for those
+                brokers, or call :meth:`refresh_server_offset` explicitly.
+            server_timezone: Optional IANA time zone name (or ``ZoneInfo``)
+                describing the broker server clock, for example
+                ``"Europe/Athens"`` (UTC+2/+3 with DST). Each timestamp is
+                converted with the offset in effect at that instant, so ranges
+                crossing a DST transition stay correct. Mutually exclusive
+                with ``server_offset``. On Windows the ``tzdata`` package
+                provides the IANA database.
             auto_reconnect: When true, a read-only operation that fails with
                 ``-10004`` (no IPC connection) or ``-10005`` (IPC timeout)
                 reconnects and retries once instead of failing. Mutating
@@ -158,7 +176,9 @@ class SyntiqMT5:
                 non-negative.
 
         Raises:
-            ValueError: If ``reconnect_attempts`` is negative.
+            ValueError: If ``reconnect_attempts`` is negative, if both
+                ``server_offset`` and ``server_timezone`` are supplied, or if
+                ``server_timezone`` is not a known IANA time zone.
 
         """
         if reconnect_attempts < 0:
@@ -167,7 +187,15 @@ class SyntiqMT5:
         self._adapter = adapter or DEFAULT_ADAPTER
         self._active = False
         self._owns_lease = False
-        self._server_offset = server_offset
+        self._clock: BrokerClock | None = make_clock(
+            server_offset=server_offset, server_timezone=server_timezone
+        )
+        self._server_offset = (
+            self._clock.offset if isinstance(self._clock, FixedOffsetClock) else None
+        )
+        self._server_timezone = (
+            self._clock.zone if isinstance(self._clock, ZoneClock) else None
+        )
         self._auto_reconnect = auto_reconnect
         self._reconnect_attempts = reconnect_attempts
         self._symbol_cache: dict[str, tuple[int, float]] = {}
@@ -192,6 +220,16 @@ class SyntiqMT5:
     def connected(self) -> bool:
         """Whether this object currently owns an initialized MT5 session."""
         return self._active
+
+    @property
+    def server_offset(self) -> timedelta | None:
+        """The configured fixed broker offset, or ``None`` in zone/no-clock mode."""
+        return self._server_offset
+
+    @property
+    def server_timezone(self) -> ZoneInfo | None:
+        """The configured broker IANA zone, or ``None`` in fixed/no-clock mode."""
+        return self._server_timezone
 
     def initialize(self, credentials: LoginCredential | None = None) -> None:
         """Initialize MT5, optionally authenticating in the same native call.
@@ -401,25 +439,37 @@ class SyntiqMT5:
         return matches[0]
 
     def symbol_info_tick(self, symbol: str) -> SymbolTick:
-        """Return the latest quote tick for ``symbol``."""
+        """Return the latest quote tick for ``symbol`` in raw broker time.
+
+        The returned ``time`` / ``time_msc`` are the broker server wall clock
+        encoded as UTC and are deliberately **not** normalised to true UTC,
+        unlike every other timed model. This makes the tick the clock probe:
+        :meth:`detect_server_offset` and :meth:`refresh_server_offset` derive
+        the broker offset from it.
+        """
         return self._model("symbol_info_tick", SymbolTick, symbol)
 
     def server_now(self) -> datetime:
         """Return the current broker server time as a timezone-aware UTC datetime.
 
-        This is ``datetime.now(UTC)`` shifted by :attr:`server_offset`. When no
-        offset is configured it is exactly ``datetime.now(UTC)``. Use this to
-        compare the broker's server wall clock against true UTC without
-        introducing the 2-3 hour live-trading drift caused by treating
-        server-encoded timestamps as true UTC.
+        In fixed-offset mode this is ``datetime.now(UTC)`` shifted by
+        :attr:`server_offset`; in zone mode it is the current wall clock in
+        :attr:`server_timezone` labeled UTC. When no clock is configured it is
+        exactly ``datetime.now(UTC)``. Use this to compare the broker's server
+        wall clock against true UTC without introducing the 2-3 hour
+        live-trading drift caused by treating server-encoded timestamps as
+        true UTC.
 
         Returns:
             Current server time expressed as an aware UTC datetime.
         """
         now = datetime.now(UTC)
-        if self._server_offset is not None:
-            return now + self._server_offset
-        return now
+        clock = self._clock
+        if clock is None:
+            return now
+        if isinstance(clock, FixedOffsetClock):
+            return now + clock.offset
+        return clock.server_now()
 
     @classmethod
     def detect_server_offset(
@@ -464,6 +514,54 @@ class SyntiqMT5:
         if abs(diff - rounded) <= 300.0:  # ~±5 minute tolerance
             return timedelta(seconds=rounded)
         return None
+
+    def refresh_server_offset(self, symbol: str) -> timedelta:
+        """Re-detect the fixed broker offset from the latest tick and adopt it.
+
+        Reads the raw :meth:`symbol_info_tick` for ``symbol`` (which must be a
+        fresh tick: detection compares it against now), updates the session's
+        fixed offset, and returns the new offset. There is no implicit refresh
+        on reads or trades; call this explicitly from your scheduler when a
+        fixed-offset broker changes its offset. Prefer ``server_timezone`` for
+        brokers whose offset follows DST rules.
+
+        Args:
+            symbol: Instrument whose latest tick carries current broker time.
+
+        Returns:
+            The newly adopted fixed offset.
+
+        Raises:
+            MT5StateError: If the session is timezone-mode, has no fixed
+                offset configured, or the offset cannot be detected from the
+                latest tick. The previous offset is left unchanged.
+        """
+        if self._server_timezone is not None:
+            raise MT5StateError(
+                "refresh_server_offset",
+                -10,
+                "refresh_server_offset is unavailable with server_timezone "
+                "configured: the zone clock follows DST transitions "
+                "automatically",
+            )
+        if self._server_offset is None:
+            raise MT5StateError(
+                "refresh_server_offset",
+                -10,
+                "no fixed server_offset configured: pass server_offset or "
+                "server_timezone to the constructor first",
+            )
+        detected = self.detect_server_offset(symbol, tick=self.symbol_info_tick(symbol))
+        if detected is None:
+            raise MT5StateError(
+                "refresh_server_offset",
+                -10,
+                f"could not detect the broker offset from the latest "
+                f"{symbol} tick; keeping the previous offset",
+            )
+        self._server_offset = detected
+        self._clock = FixedOffsetClock(detected)
+        return detected
 
     def candles(
         self,
@@ -1161,25 +1259,29 @@ class SyntiqMT5:
         """Normalise broker server-clock timestamps on a model to true UTC.
 
         MT5 reports timestamps in the broker's server wall clock encoded as
-        UTC. When :attr:`server_offset` is configured, subtracting it yields
-        true UTC, so ``datetime.now(UTC) - position.time`` measures real elapsed
-        time instead of drifting by the broker offset. With no offset the model
-        is returned unchanged, preserving the pure-UTC contract.
+        UTC. The broker clock converts each field with the offset in effect
+        at that timestamp (a fixed offset, or the IANA offset for zone mode),
+        so ``datetime.now(UTC) - position.time`` measures real elapsed time
+        instead of drifting by the broker offset. With no clock the model is
+        returned unchanged, preserving the pure-UTC contract. ``SymbolTick``
+        has no broker-time fields and always passes through raw.
         """
-        offset = self._server_offset
-        if offset is None:
+        clock = self._clock
+        if clock is None:
             return model
-        seconds = int(offset.total_seconds())
-        milliseconds = seconds * 1000
         updates: dict[str, object] = {}
         for field in _BROKER_TIME_FIELDS.get(type(model), ()):
             value = getattr(model, field, 0)
             if value:
-                updates[field] = int(value) - seconds
+                converted = clock.to_utc(int(value))
+                if converted != int(value):
+                    updates[field] = converted
         for field in _BROKER_TIME_MS_FIELDS.get(type(model), ()):
             value = getattr(model, field, 0)
             if value:
-                updates[field] = int(value) - milliseconds
+                converted = clock.to_utc_ms(int(value))
+                if converted != int(value):
+                    updates[field] = converted
         if not updates:
             return model
         return model.model_copy(update=updates)
@@ -1247,9 +1349,10 @@ class SyntiqMT5:
     def _server_utc(self, value: datetime) -> datetime:
         """Normalize an aware datetime to UTC, then shift to broker server time.
 
-        Applies :meth:`_utc` (which rejects naive datetimes) first, then adds
-        the configured :attr:`_server_offset`. With no offset this is identical
-        to :meth:`_utc`.
+        Applies :meth:`_utc` (which rejects naive datetimes) first, then
+        converts through the broker clock at that instant: adding the fixed
+        :attr:`server_offset`, or the IANA offset in effect at the instant in
+        zone mode. With no clock this is identical to :meth:`_utc`.
 
         Args:
             value: Timezone-aware datetime in true UTC.
@@ -1261,9 +1364,10 @@ class SyntiqMT5:
             ValueError: If ``value`` is naive.
         """
         utc = self._utc(value)
-        if self._server_offset is not None:
-            return utc + self._server_offset
-        return utc
+        clock = self._clock
+        if clock is None:
+            return utc
+        return clock.to_server_datetime(utc)
 
     def _server_range(
         self, start: datetime, end: datetime
@@ -1274,9 +1378,8 @@ class SyntiqMT5:
             raise ValueError("date_from must be before or equal to date_to")
         return normalized
 
-    @classmethod
     def _history_query(
-        cls,
+        self,
         date_from: datetime | None,
         date_to: datetime | None,
         group: str | None,
@@ -1292,7 +1395,10 @@ class SyntiqMT5:
         if has_range:
             if date_from is None or date_to is None:
                 raise ValueError("date_from and date_to must be provided together")
-            start, end = cls._range(date_from, date_to)
+            # History bounds use the same convention as rates/ticks: true-UTC
+            # inputs are converted to broker wall time, matching the true-UTC
+            # normalisation applied to returned Deal/HistoricalOrder times.
+            start, end = self._server_range(date_from, date_to)
             return (start, end), ({"group": group} if group is not None else {})
         if group is not None:
             raise ValueError("group is only valid with date_from and date_to")
