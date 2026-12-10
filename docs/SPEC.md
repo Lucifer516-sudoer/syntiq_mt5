@@ -312,6 +312,7 @@ class OrderOutcome(StrEnum):
     NOT_FILLED = "not_filled"
     UNKNOWN = "unknown"
 
+
 class OrderReconciliation(MT5Model):
     outcome: OrderOutcome
     idempotency_key: str
@@ -565,6 +566,7 @@ class CandleColumns:
     def to_polars(self) -> Any: ...
     def to_arrow(self) -> Any: ...
 
+
 class TickColumns:
     time: memoryview
     bid: memoryview
@@ -605,13 +607,22 @@ MT5-compatible NumPy dtypes to verify against native output:
 ```python
 CANDLE_DTYPE = [
     ("time", "<i8"),
-    ("open", "<f8"), ("high", "<f8"), ("low", "<f8"), ("close", "<f8"),
-    ("tick_volume", "<u8"), ("spread", "<i4"), ("real_volume", "<u8"),
+    ("open", "<f8"),
+    ("high", "<f8"),
+    ("low", "<f8"),
+    ("close", "<f8"),
+    ("tick_volume", "<u8"),
+    ("spread", "<i4"),
+    ("real_volume", "<u8"),
 ]
 TICK_DTYPE = [
     ("time", "<i8"),
-    ("bid", "<f8"), ("ask", "<f8"), ("last", "<f8"),
-    ("volume", "<u8"), ("time_msc", "<i8"), ("flags", "<u4"),
+    ("bid", "<f8"),
+    ("ask", "<f8"),
+    ("last", "<f8"),
+    ("volume", "<u8"),
+    ("time_msc", "<i8"),
+    ("flags", "<u4"),
     ("volume_real", "<f8"),
 ]
 ```

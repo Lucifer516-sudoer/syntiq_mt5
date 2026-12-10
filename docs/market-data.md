@@ -18,15 +18,17 @@ UTC (for example UTC+2 or UTC+3), not true UTC. Passing pure-UTC datetimes to
 `copy_rates_range()` or `copy_ticks_range()` can silently shift history by
 2–3 hours in live trading.
 
-Configure a `server_offset` on the session so true-UTC inputs are shifted to
-broker server time before the native call:
+Two session options map true-UTC inputs to broker server time. Prefer the
+IANA timezone — it is the only DST-safe choice for long-running sessions:
 
 ```python
-from datetime import timedelta, UTC, datetime
+from datetime import UTC, datetime
 from syntiq_mt5 import SyntiqMT5
 
-# Broker runs UTC+2.
-mt5 = SyntiqMT5(credentials, server_offset=timedelta(hours=2))
+# Primary path: the broker's IANA timezone. Every timestamp is converted
+# with the offset that applied at that instant, so ranges spanning a DST
+# transition (e.g. Europe/Athens UTC+2 <-> UTC+3) stay correct all year.
+mt5 = SyntiqMT5(credentials, server_timezone="Europe/Athens")
 
 bars = mt5.copy_rates_range(
     "EURUSD",
@@ -39,17 +41,44 @@ bars = mt5.copy_rates_range(
 now = mt5.server_now()
 ```
 
-When `server_offset` is configured, returned timestamps are normalised back to
-true UTC as well: `Position.time`/`time_update`, `Order.time_setup`/`time_done`,
-`Deal.time`, `Candle.time`, and `Tick.time` (plus their `*_msc` companions).
-Subtracting a server-encoded position time from `datetime.now(UTC)` therefore
-measures real elapsed time instead of drifting by the broker offset.
+For brokers on a fixed offset (no DST), keep the classic form and refresh it
+explicitly when the broker changes its clock:
 
-`server_offset=None` (the default) preserves pure-UTC behaviour exactly, and
-returned timestamps pass through untouched. Use
-`SyntiqMT5.detect_server_offset("EURUSD", tick)` to derive the offset from the
-latest tick timestamp, rounded to whole-hour or half-hour increments. All
-date inputs must be timezone-aware; naive datetimes are rejected.
+```python
+from datetime import timedelta
+
+mt5 = SyntiqMT5(credentials, server_offset=timedelta(hours=2))
+mt5.refresh_server_offset("EURUSD")  # re-derive from the latest tick
+```
+
+When either option is configured, returned timestamps are normalised back to
+true UTC per timestamp: `Position.time`/`time_update`,
+`Order.time_setup`/`time_done`, `Deal.time`, `Candle.time`, and `Tick.time`
+(plus their `*_msc` companions). History query bounds
+(`history_orders_get` / `history_deals_get`) are shifted to broker server
+time the same way, so inputs and normalised outputs agree. Subtracting a
+server-encoded position time from `datetime.now(UTC)` therefore measures
+real elapsed time instead of drifting by the broker offset.
+
+One deliberate exception: `symbol_info_tick()` timestamps stay **raw broker
+wall clock**. That is the probe behind `detect_server_offset()` — deriving
+an offset from an already-normalised tick would be circular. Do not compare
+`SymbolTick.time` against true UTC without converting it yourself.
+
+`server_offset=None` (the default, with no `server_timezone`) preserves
+pure-UTC behaviour exactly, and returned timestamps pass through untouched.
+Passing both `server_offset` and `server_timezone` raises `ValueError`.
+Use `SyntiqMT5.detect_server_offset("EURUSD", tick)` to derive a fixed
+offset from the latest tick timestamp, rounded to whole-hour or half-hour
+increments. All date inputs must be timezone-aware; naive datetimes are
+rejected.
+
+DST limits: during the autumn fall-back, one wall-clock hour repeats and
+MT5 epochs cannot distinguish the two occurrences; conversion uses the
+first (`fold=0`). A fixed `server_offset` also cannot correctly normalise
+a historical range that spans a DST transition — use `server_timezone`
+for those. On Windows the IANA database comes from the installed `tzdata`
+package (a Windows-only dependency of this library).
 
 ## Historical rates
 
@@ -109,6 +138,24 @@ Use `COPY_TICKS_ALL`, `COPY_TICKS_INFO`, or `COPY_TICKS_TRADE`:
 ```python
 ticks = mt5.copy_ticks_from("EURUSD", start, 10_000, constants.COPY_TICKS_ALL)
 ```
+
+## High-volume columnar data
+
+Building 100k+ Pydantic models just to hand the numbers to NumPy/Polars is
+wasteful. The `*_columnar` fetches return contiguous stdlib `array` buffers
+(`CandleColumns` / `TickColumns`) built straight from the raw adapter
+payload — no per-row model construction — with the same broker-clock
+normalisation as the tuple APIs:
+
+```python
+cols = mt5.candles_columnar("EURUSD", constants.TIMEFRAME_M1, 100_000)
+frame = cols.to_polars()   # or .to_numpy() / .to_pandas() / .to_arrow()
+```
+
+`numpy` is an optional extra (`pip install "syntiq-mt5[columnar]"`);
+`pandas`, `polars`, and `pyarrow` are detected lazily if you already have
+them installed and are never hard dependencies. Signed/unsigned array
+typecodes match the native MT5 dtypes, so exports need no casts.
 
 ## Market depth
 

@@ -5,7 +5,7 @@ The example is read-only and safe to try with a demo account.
 
 <div class="syntiq-page-note">
 <strong>Before you begin</strong>
-<span>Python 3.12+, Windows, MetaTrader 5, and a broker demo account.</span>
+<span>Python 3.11+, Windows, MetaTrader 5, and a broker demo account.</span>
 </div>
 
 ## 1. Install

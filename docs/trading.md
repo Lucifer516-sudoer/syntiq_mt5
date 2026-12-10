@@ -107,6 +107,54 @@ result = mt5.buy("EURUSD", 0.1, max_requote_retries=2)
   retry budget is exhausted.
 - Each resend is a real order send: keep the budget small.
 
+## Idempotent sends and reconciliation
+
+A transport timeout does not tell you whether the broker filled the order.
+Pass an opt-in, keyword-only `idempotency_key` to `order_send()`, `buy()`,
+`sell()`, `close_position()`, or `close_all()` to make the outcome
+recoverable. The key is never sent as a native request field:
+
+- the session prefixes a deterministic 12-character tag derived from the
+  key onto the MT5 comment (before your comment, so broker suffixes like
+  `[sl]` cannot truncate it). The composed comment must fit MT5's
+  31-character limit in both characters and UTF-8 bytes, else
+  `TradeRequestError` is raised before anything is sent;
+- with `RemoteMT5Adapter`, the key also travels as an `Idempotency-Key`
+  header and the bridge dedupes same-key retries while it lives (see
+  [Remote execution](remote.md#idempotent-order-sends-timeout-recovery));
+- transport failures raise `MT5TransportError` with `.idempotency_key` set.
+
+```python
+from syntiq_mt5 import MT5TransportError
+
+try:
+    result = mt5.buy("EURUSD", 0.01, idempotency_key="open-2026-001")
+except MT5TransportError as exc:
+    reconciliation = mt5.reconcile_order(exc.idempotency_key)
+    print(reconciliation.outcome)  # filled | not_filled | unknown
+```
+
+`reconcile_order()` reads positions, active orders, and history by comment
+tag (optionally narrowed by `magic`/`symbol` and an aware-UTC window;
+default `now - 1h` to `now + 5min`) and returns a strict three-state
+`OrderReconciliation`:
+
+- `FILLED` — a filled order, a deal, or a matching open position exists
+  (partial fills count, with `filled_volume` reported);
+- `NOT_FILLED` — only a terminal rejected/canceled/expired order matches;
+- `UNKNOWN` — no rows, ambiguous rows, or a still-resting pending order
+  (the reason names its ticket/state; pending orders are never reported as
+  not filled). Scope is market orders: a resting pending order is
+  `UNKNOWN` until it fills or terminates, and an SL/TP modification is
+  `FILLED` only when a filled history order carries the tag.
+
+Two restrictions keep keys honest: a keyed send cannot be combined with
+`max_requote_retries > 0` (each resend changes the payload), and
+`close_all(idempotency_key=...)` derives `"<key>:<ticket>"` per position —
+on a mid-loop timeout, reconcile the failed ticket from
+`exc.idempotency_key`, then re-call `close_all` with a fresh base key;
+already-closed tickets are skipped because positions are recomputed.
+
 ## Calculations
 
 ```python

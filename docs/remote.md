@@ -1,7 +1,7 @@
 # Remote execution
 
 Run `SyntiqMT5` on Linux or macOS against a MetaTrader 5 terminal executing
-on a Windows/Wine host or a Windows VPS, over HTTP/JSON.
+on a Windows VPS, over HTTP/JSON.
 
 ## Architecture
 
@@ -12,14 +12,14 @@ YOUR CODE (Linux / macOS / Windows)
 RemoteMT5Adapter  --->  HTTP/1.1 keep-alive + Bearer token
     |
     v
-syntiq-mt5-bridge  --->  MetaTrader5 terminal (Windows / Wine)
+syntiq-mt5-bridge  --->  MetaTrader5 terminal (Windows VPS)
 ```
 
 - `SyntiqMT5` is unchanged — it consumes any `MT5Adapter`.
 - `RemoteMT5Adapter` (`syntiq_mt5.remote`) is the client transport: one HTTP
   request per `call()`, no automatic retries (so `order_send` is never
   double-filled), `health()`, `close()` / context manager.
-- `syntiq-mt5-bridge` (`syntiq_mt5.bridge`) runs on the Windows/Wine host
+- `syntiq-mt5-bridge` (`syntiq_mt5.bridge`) runs on the Windows host
   next to the MT5 terminal: stdlib `ThreadingHTTPServer` + `MetaTrader5`,
   zero third-party dependencies. `POST /call`, `GET /health`, strict
   `ALLOWED_OPS` allowlist, Bearer token auth via `hmac.compare_digest`.
@@ -32,7 +32,7 @@ On the **client machine** (Linux/macOS/Windows):
 pip install "syntiq-mt5[remote]"
 ```
 
-On the **bridge host** (Windows or Wine; `MetaTrader5` is Windows-only):
+On the **bridge host** (Windows; `MetaTrader5` is Windows-only):
 
 ```bash
 pip install syntiq-mt5   # core package; httpx not required here
@@ -48,12 +48,15 @@ SYNTIQ_BRIDGE_TOKEN="<strong-random-token>" syntiq-mt5-bridge
 
 Binds `127.0.0.1:8765` by default. Override with `SYNTIQ_BRIDGE_HOST` and
 `SYNTIQ_BRIDGE_PORT`. `SYNTIQ_BRIDGE_LOCK_TIMEOUT` (default `5` seconds) bounds
-how long a request waits for the terminal lock.
+how long a request waits for the terminal lock. Keyed `order_send` requests are
+deduped by an in-memory idempotency cache: `SYNTIQ_BRIDGE_IDEMPOTENCY_TTL`
+(seconds, default `600`; `0` disables keyed requests) and
+`SYNTIQ_BRIDGE_IDEMPOTENCY_MAX` (max entries, default `1024`).
 
 ### Connecting your client
 
 ```python
-from syntiq_mt5 import SyntiqMT5
+from syntiq_mt5 import SyntiqMT5, constants
 from syntiq_mt5.remote import RemoteMT5Adapter
 
 adapter = RemoteMT5Adapter("http://127.0.0.1:8765", token="<same-token>")
@@ -64,24 +67,8 @@ with SyntiqMT5(adapter=adapter) as mt5:
 
 ## Deployment options
 
-### Linux/macOS client + Wine bridge (local)
-
-Run the bridge inside a pinned Wine container on the same machine:
-
-```dockerfile
-FROM ubuntu:24.04
-RUN apt-get update && apt-get install -y --no-install-recommends \
-        wine64 python3 python3-pip && rm -rf /var/lib/apt/lists/*
-WORKDIR /app
-COPY . .
-RUN pip install syntiq-mt5
-ENV SYNTIQ_BRIDGE_TOKEN="<strong-random-token>"
-EXPOSE 8765
-CMD ["syntiq-mt5-bridge"]
-```
-
-Then forward `127.0.0.1:8765` from your strategy container (Docker
-networking or `localhost` on the host) and connect the client to it.
+Running the MT5 terminal under Wine is not supported or documented; use a
+Windows VPS (or a Windows workstation you control) next to the bridge.
 
 ### Windows VPS (remote client)
 
@@ -97,6 +84,50 @@ reach it from your Linux/macOS machine over:
   (exposes the port to every interface). Connect the client to
   `http://<tailscale-ip>:8765`. Alternatively keep `127.0.0.1` and use SSH
   port-forwarding (`ssh -L 8765:127.0.0.1:8765 user@vps`) or `tailscale serve`.
+
+## Idempotent order sends (timeout recovery)
+
+An unkeyed remote `order_send` that times out leaves the broker outcome
+unknown: the bridge may have filled it. Pass an opt-in `idempotency_key`
+(kw-only on `order_send`, `buy`, `sell`, `close_position`, `close_all`) to
+make retries safe:
+
+--8<-- "snippets/remote_timeout.py"
+
+Semantics:
+
+- **Comment tag.** The session prefixes a deterministic 12-character tag
+  (`~...`) derived from the key onto the MT5 comment, before your comment, so
+  broker-appended suffixes (`[sl]`, `[tp]`, partial fills) never truncate it.
+  The composed comment must fit MT5's 31-character limit in both characters
+  and UTF-8 bytes; overflow raises `TradeRequestError` before anything is
+  sent — your comment is never silently truncated or clobbered.
+- **Bridge dedup.** The client sends the key as an `Idempotency-Key` header
+  (only valid for `order_send`). While the request is in flight, a duplicate
+  gets `409 idempotency_in_progress` immediately (cache lock is separate from
+  the terminal lock) with `Retry-After: 1`. After completion, a same-key,
+  same-payload retry replays the original response with
+  `Idempotent-Replay: true` — the backend runs once. Same key with a
+  different payload is `409 idempotency_conflict`. Entries expire after
+  `SYNTIQ_BRIDGE_IDEMPOTENCY_TTL` seconds; a full cache of in-flight entries
+  answers `503 idempotency_cache_full`.
+- **Failures carry the key.** Transport/protocol failures raise
+  `MT5TransportError` with `.idempotency_key` set (codes `-32010` conflict,
+  `-32011` in progress, `-32012` invalid key, `-32013` cache full), so your
+  `except` block knows exactly which key to reconcile or retry.
+- **Requote restriction.** A keyed send cannot be combined with
+  `max_requote_retries > 0` (each requote resend changes the payload);
+  the combination raises `TradeRequestError` upfront.
+- **`close_all` recovery.** `close_all(idempotency_key=...)` derives
+  `"<key>:<ticket>"` per position. If it times out mid-loop, reconcile the
+  failed ticket from `MT5TransportError.idempotency_key`, then call
+  `close_all` again with a *fresh* base key for the remaining positions
+  (already-closed tickets are skipped because positions are recomputed).
+
+Limits: the bridge cache is in-memory only. A bridge restart (or TTL expiry)
+forgets keys, so same-key replay protection ends — fall back to
+`reconcile_order(key)`, which reads positions, active orders, and history
+by comment tag and returns `FILLED`, `NOT_FILLED`, or `UNKNOWN`.
 
 ## Security checklist
 
@@ -126,10 +157,11 @@ reach it from your Linux/macOS machine over:
   `shutdown()` -> `initialize()` (and `login()` when credentials exist) and
   retries a read once when the link drops (`-10004` / `-10005`). Writes never
   reconnect-and-replay.
-- **No retries:** `order_send` (and every operation) crosses the adapter seam
-  at most once. A timeout raises `MT5TransportError` and leaves the broker
-  outcome unknown — reconcile via `positions()` / `history_deals_get()` on
-  the next call.
+- **No automatic retries:** every operation crosses the adapter seam at most
+  once. A timeout raises `MT5TransportError` and leaves the broker outcome
+  unknown. With an opt-in `idempotency_key`, retry the same call (the bridge
+  replays the cached response) or call `reconcile_order()`; see
+  [Idempotent order sends](#idempotent-order-sends-timeout-recovery).
 - **Error layers:** transport/auth/protocol failures raise
   `MT5TransportError`; genuine MT5 failures (rejection sentinels) raise
   `MT5CallError` through `SyntiqMT5`, exactly as with a local terminal.
