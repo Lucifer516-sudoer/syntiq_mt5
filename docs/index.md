@@ -66,7 +66,7 @@ pip install syntiq-mt5
 <section class="syntiq-proof" markdown>
 <div><strong>1</strong><span>managed process-global session</span></div>
 <div><strong>0</strong><span>ambiguous result wrappers</span></div>
-<div><strong>216</strong><span>contract tests</span></div>
+<div><strong>300+</strong><span>contract tests</span></div>
 <div><strong>100%</strong><span>typed public package</span></div>
 </section>
 
@@ -134,14 +134,41 @@ money in live trading. `syntiq-mt5` closes those gaps at the type level.
 |---|---|
 | `last_error()` is overwritten by the next call — you lose the real error. | Every call captures `last_error()` atomically, locked to the session. |
 | Empty results and failures both look like falsy/`None`. | Empty is an explicit `tuple` (`()`); failures raise typed `MT5Error`. |
-| `copy_rates_range()` / `copy_ticks_range()` shift 2–3 hours live because MT5 timestamps are broker server time, not true UTC. | Optional `server_offset` maps true-UTC inputs to broker server time; `server_now()` and `detect_server_offset()` help you derive it. |
+| `copy_rates_range()` / `copy_ticks_range()` shift 2–3 hours live because MT5 timestamps are broker server time, not true UTC. | `server_timezone="Europe/Athens"` (IANA) converts per timestamp across DST; fixed `server_offset` + `refresh_server_offset()` covers non-DST brokers. [Broker-clock snippet](#broker-clock-drift) |
 | `candles()` position `0` is the still-forming bar — lookahead bias in backtests. | `candles()` starts at position `1` by default; opt in to `include_current=True`. |
 | `sl=0` / `tp=0` silently mean "no stop" but are indistinguishable from a real zero level. | High-level helpers use `None` for unset stops; `0` is a real, wired level. |
 | Non-finite prices/volumes reach the terminal and fail opaquely. | Pre-flight guard rejects `NaN`/`inf`/`-inf` before the request is sent. |
 | Picking a `OrderFilling` mode the symbol doesn't support rejects the trade. | Filling mode auto-resolves from `symbol_info.filling_mode` (FOK → IOC → RETURN). |
-| Strategy tests need a live MT5 terminal or hand-rolled string-matching fakes. | `InMemoryAdapter` is a typed, stateful test double with call recording and failure injection. |
-| `MetaTrader5` is Windows-only — Linux/macOS clients can't run a local terminal. | `RemoteMT5Adapter` + `syntiq-mt5-bridge` drive a Windows/Wine or VPS terminal over HTTP/JSON; see the Remote Execution guide. |
+| Strategy tests need a live MT5 terminal or hand-rolled string-matching fakes. | `InMemoryAdapter` is a typed, stateful test double with call recording and failure injection. [Failure-injection snippet](#testing-without-a-terminal) |
+| `MetaTrader5` is Windows-only — Linux/macOS clients can't run a local terminal. | `RemoteMT5Adapter` + `syntiq-mt5-bridge` drive a Windows VPS terminal over HTTP/JSON. [Timeout-recovery snippet](#remote-timeouts) |
 | Tests can accidentally close manual (`magic == 0`) trades. | `close_all(*, magic=int)` requires an explicit magic. |
+
+### Broker-clock drift
+
+A fixed broker offset silently goes stale at the spring/autumn DST change.
+Give the session the broker's IANA timezone instead: every bar, tick, deal,
+and query bound is converted with the offset that applied at that instant.
+`symbol_info_tick()` deliberately stays raw — it is the probe behind
+`detect_server_offset()` and `refresh_server_offset()`:
+
+--8<-- "snippets/clock_dst.py"
+
+### Remote timeouts
+
+When a remote `order_send` times out, the bridge may already have filled
+the order. Opt in to an idempotency key: the session prefixes a deterministic
+tag onto the MT5 comment (never truncating your own comment), the bridge
+dedupes same-key retries while it lives, and `reconcile_order()` answers
+FILLED / NOT_FILLED / UNKNOWN from broker state after a restart:
+
+--8<-- "snippets/remote_timeout.py"
+
+### Testing without a terminal
+
+Inject the exact broker rejection you need to rehearse, then assert on the
+typed error and the recorded calls — deterministic on any OS, no terminal:
+
+--8<-- "snippets/inmemory_failure.py"
 
 ## Start where you are
 

@@ -4,6 +4,54 @@ All notable changes to this project are documented in this file.
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.0] - 2026-12-10
+
+### Added
+
+- DST-safe broker clock: `SyntiqMT5(..., server_timezone="Europe/Athens")`
+  converts every broker timestamp per instant (and every query bound), so
+  long-running sessions survive UTC+2 <-> UTC+3 transitions without
+  drifting an hour. Fixed `server_offset` remains, with explicit
+  `refresh_server_offset(symbol)`; `server_offset`/`server_timezone`
+  properties; mutually exclusive constructor options. `symbol_info_tick()`
+  stays raw broker wall clock as the documented clock probe.
+- Opt-in remote idempotency: kw-only `idempotency_key` on `order_send()`,
+  `buy()`, `sell()`, `close_position()`, and `close_all()` prefixes a
+  deterministic tag to the MT5 comment (31-character/byte validated,
+  never truncating user text), sends an `Idempotency-Key` header through
+  the new `IdempotentAdapter.call_idempotent`, and rides on
+  `MT5TransportError.idempotency_key` when a keyed call fails in transit.
+- Bridge dedup cache (`Idempotency-Key` on `POST /call`, `order_send`
+  only): in-flight duplicates get an immediate `409` (cache lock separate
+  from the terminal lock), completed keys replay the cached response,
+  same-key/different-payload is a `409` conflict;
+  `SYNTIQ_BRIDGE_IDEMPOTENCY_TTL` (default 600s, `0` disables) and
+  `SYNTIQ_BRIDGE_IDEMPOTENCY_MAX` (default 1024).
+- `reconcile_order()` returns a strict three-state `OrderReconciliation`
+  (`OrderOutcome`: `FILLED` / `NOT_FILLED` / `UNKNOWN`) from broker state
+  by comment tag — the recovery path after timeouts and bridge restarts,
+  including the documented `close_all` partial-timeout recovery rule.
+- Columnar market data: `candles_columnar()`, `copy_rates_from_columnar()`,
+  `copy_rates_range_columnar()`, `copy_ticks_from_columnar()`, and
+  `copy_ticks_range_columnar()` return array-backed `CandleColumns` /
+  `TickColumns` (stdlib `array` + read-only memoryviews, signed/unsigned
+  typecodes matching native MT5 dtypes) built without per-row Pydantic
+  models, with lazy `.to_numpy()` / `.to_pandas()` / `.to_polars()` /
+  `.to_arrow()` exporters and an optional `columnar` extra (NumPy);
+  pandas/Polars/PyArrow stay user-installed. 100k rows: ~0.23s, ~6.1 MiB
+  (vs ~108 MiB for the model path).
+- Documentation: comparison table aligned across README/homepage with
+  three tested, runnable failure-mode snippets (broker clock, remote
+  timeout, InMemoryAdapter failure injection); idempotency, columnar,
+  and clock semantics documented across the guides and API reference.
+
+### Changed
+
+- History query bounds (`history_orders_get` / `history_deals_get`) are
+  now shifted to broker server time like rates/ticks, matching the
+  normalised true-UTC timestamps returned in `Deal`/`HistoricalOrder`.
+- Bumped version `0.4.0` -> `0.5.0`.
+
 ## [0.4.0] - 2026-12-08
 
 ### Added

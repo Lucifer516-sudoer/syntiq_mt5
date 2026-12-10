@@ -12,10 +12,22 @@ from contextlib import contextmanager, suppress
 from datetime import UTC, datetime, timedelta
 from threading import Lock
 from typing import Any, TypeVar, cast
+from zoneinfo import ZoneInfo
 
 from pydantic import ValidationError
 
 from syntiq_mt5 import constants
+from syntiq_mt5._internal.clock import (
+    BrokerClock,
+    FixedOffsetClock,
+    ZoneClock,
+    make_clock,
+)
+from syntiq_mt5._internal.idempotency import (
+    idempotency_tag,
+    tagged_comment,
+    validate_idempotency_key,
+)
 from syntiq_mt5._internal.model import MT5Model
 from syntiq_mt5._internal.native import DEFAULT_ADAPTER
 from syntiq_mt5._internal.trading import (
@@ -24,9 +36,10 @@ from syntiq_mt5._internal.trading import (
     validate_request_finiteness,
 )
 from syntiq_mt5.account.models import AccountInfo
-from syntiq_mt5.adapter import AdapterReply, MT5Adapter
+from syntiq_mt5.adapter import AdapterReply, IdempotentAdapter, MT5Adapter
+from syntiq_mt5.columnar import CandleColumns, TickColumns
 from syntiq_mt5.connection.models import LoginCredential
-from syntiq_mt5.enums import OrderFilling, OrderType, TradeAction
+from syntiq_mt5.enums import OrderFilling, OrderState, OrderType, TradeAction
 from syntiq_mt5.errors import (
     ErrorInfo,
     MT5CallError,
@@ -41,6 +54,8 @@ from syntiq_mt5.market_book.models import BookEntry
 from syntiq_mt5.orders.models import (
     HistoricalOrder,
     Order,
+    OrderOutcome,
+    OrderReconciliation,
     TradeCheckResult,
     TradeRequest,
     TradeResult,
@@ -89,9 +104,10 @@ def _default_chunk_days(timeframe: int) -> int:
     return 365
 
 
-# Broker server-clock fields normalised back to true UTC when ``server_offset``
-# is configured. Seconds fields are shifted by the offset; ``*_msc`` fields by
-# the same offset in milliseconds. Zero means "unset" and is left untouched.
+# Broker server-clock fields normalised back to true UTC when a broker clock
+# is configured. Each field is converted with the offset in effect at that
+# timestamp. Zero means "unset" and is left untouched. ``SymbolTick`` is
+# deliberately absent: it stays raw as the clock probe.
 _BROKER_TIME_FIELDS: dict[type[MT5Model], tuple[str, ...]] = {
     Position: ("time", "time_update"),
     Order: ("time_setup", "time_done"),
@@ -133,6 +149,7 @@ class SyntiqMT5:
         *,
         adapter: MT5Adapter | None = None,
         server_offset: timedelta | None = None,
+        server_timezone: str | ZoneInfo | None = None,
         auto_reconnect: bool = False,
         reconnect_attempts: int = 1,
     ) -> None:
@@ -147,7 +164,16 @@ class SyntiqMT5:
                 offset so true-UTC inputs are shifted to server time before
                 crossing the adapter seam, and so returned timestamps are
                 normalised back to true UTC. ``None`` (the default) preserves
-                the current pure-UTC behaviour exactly.
+                the current pure-UTC behaviour exactly. A fixed offset cannot
+                follow DST transitions; use ``server_timezone`` for those
+                brokers, or call :meth:`refresh_server_offset` explicitly.
+            server_timezone: Optional IANA time zone name (or ``ZoneInfo``)
+                describing the broker server clock, for example
+                ``"Europe/Athens"`` (UTC+2/+3 with DST). Each timestamp is
+                converted with the offset in effect at that instant, so ranges
+                crossing a DST transition stay correct. Mutually exclusive
+                with ``server_offset``. On Windows the ``tzdata`` package
+                provides the IANA database.
             auto_reconnect: When true, a read-only operation that fails with
                 ``-10004`` (no IPC connection) or ``-10005`` (IPC timeout)
                 reconnects and retries once instead of failing. Mutating
@@ -158,7 +184,9 @@ class SyntiqMT5:
                 non-negative.
 
         Raises:
-            ValueError: If ``reconnect_attempts`` is negative.
+            ValueError: If ``reconnect_attempts`` is negative, if both
+                ``server_offset`` and ``server_timezone`` are supplied, or if
+                ``server_timezone`` is not a known IANA time zone.
 
         """
         if reconnect_attempts < 0:
@@ -167,7 +195,15 @@ class SyntiqMT5:
         self._adapter = adapter or DEFAULT_ADAPTER
         self._active = False
         self._owns_lease = False
-        self._server_offset = server_offset
+        self._clock: BrokerClock | None = make_clock(
+            server_offset=server_offset, server_timezone=server_timezone
+        )
+        self._server_offset = (
+            self._clock.offset if isinstance(self._clock, FixedOffsetClock) else None
+        )
+        self._server_timezone = (
+            self._clock.zone if isinstance(self._clock, ZoneClock) else None
+        )
         self._auto_reconnect = auto_reconnect
         self._reconnect_attempts = reconnect_attempts
         self._symbol_cache: dict[str, tuple[int, float]] = {}
@@ -192,6 +228,16 @@ class SyntiqMT5:
     def connected(self) -> bool:
         """Whether this object currently owns an initialized MT5 session."""
         return self._active
+
+    @property
+    def server_offset(self) -> timedelta | None:
+        """The configured fixed broker offset, or ``None`` in zone/no-clock mode."""
+        return self._server_offset
+
+    @property
+    def server_timezone(self) -> ZoneInfo | None:
+        """The configured broker IANA zone, or ``None`` in fixed/no-clock mode."""
+        return self._server_timezone
 
     def initialize(self, credentials: LoginCredential | None = None) -> None:
         """Initialize MT5, optionally authenticating in the same native call.
@@ -401,25 +447,37 @@ class SyntiqMT5:
         return matches[0]
 
     def symbol_info_tick(self, symbol: str) -> SymbolTick:
-        """Return the latest quote tick for ``symbol``."""
+        """Return the latest quote tick for ``symbol`` in raw broker time.
+
+        The returned ``time`` / ``time_msc`` are the broker server wall clock
+        encoded as UTC and are deliberately **not** normalised to true UTC,
+        unlike every other timed model. This makes the tick the clock probe:
+        :meth:`detect_server_offset` and :meth:`refresh_server_offset` derive
+        the broker offset from it.
+        """
         return self._model("symbol_info_tick", SymbolTick, symbol)
 
     def server_now(self) -> datetime:
         """Return the current broker server time as a timezone-aware UTC datetime.
 
-        This is ``datetime.now(UTC)`` shifted by :attr:`server_offset`. When no
-        offset is configured it is exactly ``datetime.now(UTC)``. Use this to
-        compare the broker's server wall clock against true UTC without
-        introducing the 2-3 hour live-trading drift caused by treating
-        server-encoded timestamps as true UTC.
+        In fixed-offset mode this is ``datetime.now(UTC)`` shifted by
+        :attr:`server_offset`; in zone mode it is the current wall clock in
+        :attr:`server_timezone` labeled UTC. When no clock is configured it is
+        exactly ``datetime.now(UTC)``. Use this to compare the broker's server
+        wall clock against true UTC without introducing the 2-3 hour
+        live-trading drift caused by treating server-encoded timestamps as
+        true UTC.
 
         Returns:
             Current server time expressed as an aware UTC datetime.
         """
         now = datetime.now(UTC)
-        if self._server_offset is not None:
-            return now + self._server_offset
-        return now
+        clock = self._clock
+        if clock is None:
+            return now
+        if isinstance(clock, FixedOffsetClock):
+            return now + clock.offset
+        return clock.server_now()
 
     @classmethod
     def detect_server_offset(
@@ -464,6 +522,54 @@ class SyntiqMT5:
         if abs(diff - rounded) <= 300.0:  # ~±5 minute tolerance
             return timedelta(seconds=rounded)
         return None
+
+    def refresh_server_offset(self, symbol: str) -> timedelta:
+        """Re-detect the fixed broker offset from the latest tick and adopt it.
+
+        Reads the raw :meth:`symbol_info_tick` for ``symbol`` (which must be a
+        fresh tick: detection compares it against now), updates the session's
+        fixed offset, and returns the new offset. There is no implicit refresh
+        on reads or trades; call this explicitly from your scheduler when a
+        fixed-offset broker changes its offset. Prefer ``server_timezone`` for
+        brokers whose offset follows DST rules.
+
+        Args:
+            symbol: Instrument whose latest tick carries current broker time.
+
+        Returns:
+            The newly adopted fixed offset.
+
+        Raises:
+            MT5StateError: If the session is timezone-mode, has no fixed
+                offset configured, or the offset cannot be detected from the
+                latest tick. The previous offset is left unchanged.
+        """
+        if self._server_timezone is not None:
+            raise MT5StateError(
+                "refresh_server_offset",
+                -10,
+                "refresh_server_offset is unavailable with server_timezone "
+                "configured: the zone clock follows DST transitions "
+                "automatically",
+            )
+        if self._server_offset is None:
+            raise MT5StateError(
+                "refresh_server_offset",
+                -10,
+                "no fixed server_offset configured: pass server_offset or "
+                "server_timezone to the constructor first",
+            )
+        detected = self.detect_server_offset(symbol, tick=self.symbol_info_tick(symbol))
+        if detected is None:
+            raise MT5StateError(
+                "refresh_server_offset",
+                -10,
+                f"could not detect the broker offset from the latest "
+                f"{symbol} tick; keeping the previous offset",
+            )
+        self._server_offset = detected
+        self._clock = FixedOffsetClock(detected)
+        return detected
 
     def candles(
         self,
@@ -637,6 +743,138 @@ class SyntiqMT5:
         rows = self._rows("copy_ticks_range", symbol, start, end, flags)
         return tuple(self._parse_model("copy_ticks_range", Tick, row) for row in rows)
 
+    def candles_columnar(
+        self,
+        symbol: str,
+        timeframe: int,
+        count: int,
+        *,
+        include_current: bool = False,
+    ) -> CandleColumns:
+        """Return recent candles as contiguous columns instead of models.
+
+        Same validation and broker-clock normalisation as :meth:`candles`,
+        but the raw adapter payload is copied straight into columnar buffers:
+        no per-row ``Candle`` models are built. Use this path for bulk
+        history on memory-constrained hosts.
+
+        Raises:
+            ValueError: If ``count`` is not positive.
+            MT5PayloadError: If the terminal payload is malformed.
+        """
+        if count <= 0:
+            raise ValueError("count must be greater than zero")
+        start_pos = 0 if include_current else 1
+        return self._candle_columns(
+            "copy_rates_from_pos", symbol, timeframe, start_pos, count
+        )
+
+    def copy_rates_from_columnar(
+        self,
+        symbol: str,
+        timeframe: int,
+        date_from: datetime,
+        count: int,
+    ) -> CandleColumns:
+        """Return up to ``count`` bars as columns at or before a UTC instant.
+
+        Boundary conversion and validation match :meth:`copy_rates_from`.
+
+        Raises:
+            ValueError: If the datetime is naive or ``count`` is not positive.
+            MT5PayloadError: If the terminal payload is malformed.
+        """
+        if count <= 0:
+            raise ValueError("count must be greater than zero")
+        return self._candle_columns(
+            "copy_rates_from",
+            symbol,
+            timeframe,
+            self._server_utc(date_from),
+            count,
+        )
+
+    def copy_rates_range_columnar(
+        self,
+        symbol: str,
+        timeframe: int,
+        date_from: datetime,
+        date_to: datetime,
+    ) -> CandleColumns:
+        """Return candles in an inclusive UTC range as contiguous columns.
+
+        Boundary conversion and validation match :meth:`copy_rates_range`.
+
+        Raises:
+            MT5PayloadError: If the terminal payload is malformed.
+        """
+        start, end = self._server_range(date_from, date_to)
+        return self._candle_columns("copy_rates_range", symbol, timeframe, start, end)
+
+    def copy_ticks_from_columnar(
+        self,
+        symbol: str,
+        date_from: datetime,
+        count: int,
+        flags: int,
+    ) -> TickColumns:
+        """Return up to ``count`` ticks as columns from a UTC instant.
+
+        Boundary conversion and validation match :meth:`copy_ticks_from`.
+
+        Raises:
+            ValueError: If the datetime is naive or ``count`` is not positive.
+            MT5PayloadError: If the terminal payload is malformed.
+        """
+        if count <= 0:
+            raise ValueError("count must be greater than zero")
+        return self._tick_columns(
+            "copy_ticks_from",
+            symbol,
+            self._server_utc(date_from),
+            count,
+            flags,
+        )
+
+    def copy_ticks_range_columnar(
+        self,
+        symbol: str,
+        date_from: datetime,
+        date_to: datetime,
+        flags: int,
+    ) -> TickColumns:
+        """Return ticks within a UTC range as contiguous columns.
+
+        Boundary conversion and validation match :meth:`copy_ticks_range`.
+
+        Raises:
+            MT5PayloadError: If the terminal payload is malformed.
+        """
+        start, end = self._server_range(date_from, date_to)
+        return self._tick_columns("copy_ticks_range", symbol, start, end, flags)
+
+    def _candle_columns(self, operation: str, *args: object) -> CandleColumns:
+        data = self._call_required(operation, *args)
+        clock = self._clock
+        try:
+            return CandleColumns._from_raw(
+                data, to_utc=clock.to_utc if clock is not None else None
+            )
+        except (KeyError, OverflowError, TypeError, ValueError) as exc:
+            raise self._payload_error(operation, exc) from exc
+
+    def _tick_columns(self, operation: str, *args: object) -> TickColumns:
+        data = self._call_required(operation, *args)
+        clock = self._clock
+        try:
+            return TickColumns._from_raw(
+                data,
+                to_utc=clock.to_utc if clock is not None else None,
+                to_utc_ms=clock.to_utc_ms if clock is not None else None,
+            )
+        except (KeyError, OverflowError, TypeError, ValueError) as exc:
+            raise self._payload_error(operation, exc) from exc
+
     def market_book_add(self, symbol: str) -> None:
         """Subscribe the terminal to market-depth updates for ``symbol``."""
         self._call_bool("market_book_add", symbol)
@@ -738,7 +976,39 @@ class SyntiqMT5:
         validate_request_finiteness(request)
         return self._model("order_check", TradeCheckResult, request.to_native())
 
-    def order_send(self, request: TradeRequest) -> TradeResult:
+    @staticmethod
+    def _validated_key(key: str) -> str:
+        """Validate an idempotency key, raising ``TradeRequestError``."""
+        try:
+            return validate_idempotency_key(key)
+        except ValueError as exc:
+            raise TradeRequestError(str(exc)) from exc
+
+    @staticmethod
+    def _keyed_comment(comment: str, key: str) -> str:
+        """Prefix the deterministic tag onto ``comment`` (never truncate it)."""
+        try:
+            return tagged_comment(comment, key)
+        except ValueError as exc:
+            raise TradeRequestError(str(exc)) from exc
+
+    @staticmethod
+    def _reject_keyed_requotes(idempotency_key: str | None, retries: int) -> None:
+        """Reject keyed sends combined with requote resends.
+
+        A requote resend carries a fresh price/payload, so the same key would
+        either conflict at the bridge or replay the first requote. Keyed
+        callers handle requotes manually with a fresh key after reconciling.
+        """
+        if idempotency_key is not None and retries > 0:
+            raise TradeRequestError(
+                "idempotency_key cannot be combined with max_requote_retries > 0; "
+                "send once with a key, then reconcile or retry with a fresh key"
+            )
+
+    def order_send(
+        self, request: TradeRequest, *, idempotency_key: str | None = None
+    ) -> TradeResult:
         """Submit a trade request and return the broker's complete response.
 
         A returned response can represent rejection or partial execution. Inspect
@@ -746,9 +1016,35 @@ class SyntiqMT5:
 
         Runs the finiteness pre-flight guard on the request fields before
         crossing the adapter seam; no ``symbol_info`` call is made here.
+
+        Args:
+            request: Trade request to submit.
+            idempotency_key: Optional caller key. When supplied, a
+                deterministic tag derived from the key is prefixed onto the
+                MT5 comment (validated against the 31-character/byte limit
+                before any adapter call) and, for adapters implementing
+                :class:`IdempotentAdapter`, forwarded to the bridge so a
+                same-key retry cannot execute twice. Transport failures
+                carry the key on ``MT5TransportError.idempotency_key``;
+                recover the broker outcome with :meth:`reconcile_order`.
         """
-        validate_request_finiteness(request)
-        return self._model("order_send", TradeResult, request.to_native())
+        if idempotency_key is not None:
+            keyed = request.model_copy(
+                update={
+                    "comment": self._keyed_comment(request.comment, idempotency_key)
+                }
+            )
+        else:
+            keyed = request
+        validate_request_finiteness(keyed)
+        if idempotency_key is None:
+            return self._model("order_send", TradeResult, keyed.to_native())
+        return self._model(
+            "order_send",
+            TradeResult,
+            keyed.to_native(),
+            idempotency_key=idempotency_key,
+        )
 
     def _market_deal(
         self,
@@ -762,6 +1058,7 @@ class SyntiqMT5:
         comment: str = "",
         deviation: int = _DEFAULT_DEVIATION,
         filling: OrderFilling | None = None,
+        idempotency_key: str | None = None,
         max_requote_retries: int = 0,
     ) -> TradeResult:
         """Execute a market BUY or SELL and return :class:`TradeResult`.
@@ -773,10 +1070,12 @@ class SyntiqMT5:
         When ``max_requote_retries`` is positive, a broker requote/price-changed
         answer re-fetches the tick and resends, at most that many times. Any
         other retcode — including timeouts and connection loss — is returned
-        after a single send.
+        after a single send. ``idempotency_key`` cannot be combined with
+        positive requote retries (each resend is a different payload).
         """
         if max_requote_retries < 0:
             raise ValueError("max_requote_retries must be non-negative")
+        self._reject_keyed_requotes(idempotency_key, max_requote_retries)
         info = self.symbol_info(symbol)
         stop_loss = self._positive_stop(sl)
         take_profit = self._positive_stop(tp)
@@ -798,7 +1097,7 @@ class SyntiqMT5:
                 comment=comment,
             )
             normalized = normalize_trade_request(request, info, filling=filling)
-            result = self.order_send(normalized)
+            result = self.order_send(normalized, idempotency_key=idempotency_key)
             if (
                 attempt >= max_requote_retries
                 or result.retcode not in _REQUOTE_RETCODES
@@ -828,6 +1127,7 @@ class SyntiqMT5:
         comment: str = "",
         deviation: int = _DEFAULT_DEVIATION,
         filling: OrderFilling | None = None,
+        idempotency_key: str | None = None,
         max_requote_retries: int = 0,
     ) -> TradeResult:
         """Place a market BUY and return :class:`TradeResult`.
@@ -836,6 +1136,8 @@ class SyntiqMT5:
         volume/price validation, and auto-resolved filling when none is forced.
         ``max_requote_retries`` (default ``0``) opts into bounded resends on
         requote/price-changed answers, each with a freshly fetched ask.
+        ``idempotency_key`` (opt-in, see :meth:`order_send`) cannot be
+        combined with positive requote retries.
         """
         return self._market_deal(
             OrderType.BUY,
@@ -847,6 +1149,7 @@ class SyntiqMT5:
             comment=comment,
             deviation=deviation,
             filling=filling,
+            idempotency_key=idempotency_key,
             max_requote_retries=max_requote_retries,
         )
 
@@ -861,6 +1164,7 @@ class SyntiqMT5:
         comment: str = "",
         deviation: int = _DEFAULT_DEVIATION,
         filling: OrderFilling | None = None,
+        idempotency_key: str | None = None,
         max_requote_retries: int = 0,
     ) -> TradeResult:
         """Place a market SELL and return :class:`TradeResult`.
@@ -869,6 +1173,8 @@ class SyntiqMT5:
         volume/price validation, and auto-resolved filling when none is forced.
         ``max_requote_retries`` (default ``0``) opts into bounded resends on
         requote/price-changed answers, each with a freshly fetched bid.
+        ``idempotency_key`` (opt-in, see :meth:`order_send`) cannot be
+        combined with positive requote retries.
         """
         return self._market_deal(
             OrderType.SELL,
@@ -880,6 +1186,7 @@ class SyntiqMT5:
             comment=comment,
             deviation=deviation,
             filling=filling,
+            idempotency_key=idempotency_key,
             max_requote_retries=max_requote_retries,
         )
 
@@ -889,6 +1196,7 @@ class SyntiqMT5:
         *,
         deviation: int = _DEFAULT_DEVIATION,
         comment: str = "",
+        idempotency_key: str | None = None,
         max_requote_retries: int = 0,
     ) -> TradeResult:
         """Close an open position by ticket and return :class:`TradeResult`.
@@ -897,10 +1205,13 @@ class SyntiqMT5:
         current market price (bid to close a buy, ask to close a sell).
         ``max_requote_retries`` (default ``0``) opts into bounded resends on
         requote/price-changed answers, each with a freshly fetched quote.
+        ``idempotency_key`` (opt-in, see :meth:`order_send`) cannot be
+        combined with positive requote retries.
         Raises :class:`ValueError` when no open position matches ``ticket``.
         """
         if max_requote_retries < 0:
             raise ValueError("max_requote_retries must be non-negative")
+        self._reject_keyed_requotes(idempotency_key, max_requote_retries)
         position = self._position_by_ticket(ticket)
         info = self.symbol_info(position.symbol)
         close_type = OrderType.SELL if position.is_buy else OrderType.BUY
@@ -923,7 +1234,7 @@ class SyntiqMT5:
                 comment=comment,
             )
             normalized = normalize_trade_request(request, info)
-            result = self.order_send(normalized)
+            result = self.order_send(normalized, idempotency_key=idempotency_key)
             if (
                 attempt >= max_requote_retries
                 or result.retcode not in _REQUOTE_RETCODES
@@ -937,22 +1248,238 @@ class SyntiqMT5:
         magic: int,
         deviation: int = _DEFAULT_DEVIATION,
         comment: str = "",
+        idempotency_key: str | None = None,
     ) -> tuple[TradeResult, ...]:
         """Close every open position whose ``magic`` matches.
 
         ``magic`` is required and keyword-only so bots cannot accidentally
         close manual trades (which use ``magic == 0``) unless explicitly
         intended. Returns an empty tuple when no position matches.
+
+        With ``idempotency_key``, each position is closed under the derived
+        key ``f"{key}:{ticket}"`` (one base key cannot cover several distinct
+        orders). Partial-timeout recovery: if a close times out, the raised
+        ``MT5TransportError.idempotency_key`` names the failed ticket's
+        derived key — reconcile that ticket with :meth:`reconcile_order`,
+        then call ``close_all`` again with a *fresh* base key; positions
+        already closed are skipped because the open set is recomputed.
         """
+        if idempotency_key is not None:
+            self._validated_key(idempotency_key)
         results: list[TradeResult] = []
         for position in self.positions():
             if position.magic == magic:
+                derived = (
+                    f"{idempotency_key}:{position.ticket}"
+                    if idempotency_key is not None
+                    else None
+                )
                 results.append(
                     self.close_position(
-                        position.ticket, deviation=deviation, comment=comment
+                        position.ticket,
+                        deviation=deviation,
+                        comment=comment,
+                        idempotency_key=derived,
                     )
                 )
         return tuple(results)
+
+    def reconcile_order(
+        self,
+        idempotency_key: str,
+        *,
+        magic: int | None = None,
+        symbol: str | None = None,
+        since: datetime | None = None,
+        until: datetime | None = None,
+    ) -> OrderReconciliation:
+        """Reconcile a keyed order's broker outcome after an unknown result.
+
+        Intended for recovering from ``MT5TransportError`` (or any lost
+        response) on a keyed :meth:`order_send`: the deterministic comment
+        tag is looked up across historical orders/deals in the window, plus
+        currently active orders and open positions. This helper is scoped to
+        market orders (an immediate fill, rejection, or still-resting
+        pending order); it never consults the bridge replay cache.
+
+        The default window is ``now - 1h`` to ``now + 5min`` (the forward
+        buffer tolerates VPS clock skew); pass ``since`` as the submit time
+        for older retries. Matching is by tag in the comment, narrowed by
+        ``magic``/exact ``symbol`` when supplied. With no tag match but
+        ``magic``/``symbol`` supplied, a *unique* magic/symbol row may be
+        used as fallback evidence; several fallback rows stay ``UNKNOWN``.
+
+        Outcomes are strict: ``FILLED`` needs fill evidence (filled order,
+        deal, or the open position; a partial fill still counts, with
+        ``filled_volume`` reporting the amount); ``NOT_FILLED`` needs a
+        matching order in a terminal non-filled state (canceled, rejected,
+        or expired) and no fills; everything else — no rows, a still-resting
+        pending order (named in ``reason``), or ambiguous/mixed evidence —
+        is ``UNKNOWN``. Query errors propagate rather than masquerading as
+        an outcome. For SLTP/modify sends the filled historical order is
+        the success signal; without one the result is ``UNKNOWN``.
+
+        Args:
+            idempotency_key: The exact key used for the original send.
+            magic: Optional magic filter applied to every matched row.
+            symbol: Optional exact symbol filter.
+            since: Inclusive window start (aware datetime).
+            until: Inclusive window end (aware datetime).
+
+        Raises:
+            TradeRequestError: If the key is invalid.
+            ValueError: If a bound is naive or the window is inverted.
+        """
+        key = self._validated_key(idempotency_key)
+        tag = idempotency_tag(key)
+        now = datetime.now(UTC)
+        checked_from = (
+            self._utc(since) if since is not None else now - timedelta(hours=1)
+        )
+        checked_to = (
+            self._utc(until) if until is not None else now + timedelta(minutes=5)
+        )
+        if checked_from > checked_to:
+            raise ValueError("since must be before or equal to until")
+        start_ts = int(checked_from.timestamp())
+        end_ts = int(checked_to.timestamp())
+
+        def in_window(epoch: int) -> bool:
+            return start_ts <= epoch <= end_ts
+
+        def passes(row_magic: int, row_symbol: str) -> bool:
+            if magic is not None and row_magic != magic:
+                return False
+            return symbol is None or row_symbol == symbol
+
+        historical = self.history_orders_get(date_from=checked_from, date_to=checked_to)
+        deals = self.history_deals_get(date_from=checked_from, date_to=checked_to)
+        active = self.orders_get()
+        open_positions = self.positions()
+
+        def collect(
+            by_tag: bool,
+        ) -> tuple[
+            tuple[HistoricalOrder, ...],
+            tuple[Order, ...],
+            tuple[Deal, ...],
+            tuple[Position, ...],
+        ]:
+            def keep(comment: str, row_magic: int, row_symbol: str) -> bool:
+                if by_tag and tag not in comment:
+                    return False
+                return passes(row_magic, row_symbol)
+
+            return (
+                tuple(
+                    row
+                    for row in historical
+                    if keep(row.comment, row.magic, row.symbol)
+                ),
+                tuple(
+                    row
+                    for row in active
+                    if in_window(row.time_setup)
+                    and keep(row.comment, row.magic, row.symbol)
+                ),
+                tuple(row for row in deals if keep(row.comment, row.magic, row.symbol)),
+                tuple(
+                    row
+                    for row in open_positions
+                    if in_window(row.time) and keep(row.comment, row.magic, row.symbol)
+                ),
+            )
+
+        matched_hist, matched_active, matched_deals, matched_positions = collect(True)
+        ambiguous_fallback = False
+        if not (
+            matched_hist or matched_active or matched_deals or matched_positions
+        ) and (magic is not None or symbol is not None):
+            fb_hist, fb_active, fb_deals, fb_positions = collect(False)
+            fallback_total = (
+                len(fb_hist) + len(fb_active) + len(fb_deals) + len(fb_positions)
+            )
+            if fallback_total == 1:
+                matched_hist, matched_active = fb_hist, fb_active
+                matched_deals, matched_positions = fb_deals, fb_positions
+            elif fallback_total > 1:
+                matched_hist, matched_active = fb_hist, fb_active
+                matched_deals, matched_positions = fb_deals, fb_positions
+                ambiguous_fallback = True
+
+        filled_orders = tuple(
+            row for row in matched_hist if row.state == OrderState.FILLED
+        )
+        terminal_orders = tuple(
+            row
+            for row in matched_hist
+            if row.state
+            in (OrderState.CANCELED, OrderState.REJECTED, OrderState.EXPIRED)
+        )
+        filled_deals = tuple(row for row in matched_deals if row.volume > 0)
+        if matched_deals:
+            filled_volume = sum(row.volume for row in matched_deals)
+        elif filled_orders:
+            filled_volume = sum(
+                max(0.0, row.volume_initial - row.volume_current)
+                for row in filled_orders
+            )
+        elif len(matched_positions) == 1:
+            filled_volume = matched_positions[0].volume
+        else:
+            filled_volume = 0.0
+
+        if ambiguous_fallback:
+            outcome = OrderOutcome.UNKNOWN
+            reason = "multiple fallback matches for magic/symbol; outcome is ambiguous"
+        elif filled_deals:
+            outcome = OrderOutcome.FILLED
+            reason = "matching deal(s) filled in the checked window"
+        elif filled_orders and terminal_orders:
+            outcome = OrderOutcome.UNKNOWN
+            reason = "mixed fill and terminal-reject evidence for the same tag"
+        elif filled_orders:
+            outcome = OrderOutcome.FILLED
+            reason = "matching historical order is FILLED"
+        elif terminal_orders and not matched_positions:
+            outcome = OrderOutcome.NOT_FILLED
+            reason = "matching order reached a terminal non-filled state"
+        elif terminal_orders:
+            outcome = OrderOutcome.UNKNOWN
+            reason = "terminal non-filled order but a matching position is open"
+        elif len(matched_positions) == 1:
+            outcome = OrderOutcome.FILLED
+            reason = "matching position is open"
+        elif matched_active:
+            pending = matched_active[0]
+            outcome = OrderOutcome.UNKNOWN
+            reason = (
+                f"matching order {pending.ticket} is still resting "
+                f"({pending.state.name}); not yet filled or rejected"
+            )
+        elif len(matched_positions) > 1:
+            outcome = OrderOutcome.UNKNOWN
+            reason = "multiple matching open positions; outcome is ambiguous"
+        elif matched_hist or matched_deals:
+            outcome = OrderOutcome.UNKNOWN
+            reason = "matching rows exist but carry no conclusive outcome"
+        else:
+            outcome = OrderOutcome.UNKNOWN
+            reason = "no matching orders, deals, or positions in the checked window"
+
+        return OrderReconciliation(
+            outcome=outcome,
+            idempotency_key=key,
+            tag=tag,
+            reason=reason,
+            historical_orders=matched_hist,
+            active_orders=matched_active,
+            deals=matched_deals,
+            position=matched_positions[0] if len(matched_positions) == 1 else None,
+            filled_volume=filled_volume,
+            checked_from=checked_from,
+            checked_to=checked_to,
+        )
 
     def _position_by_ticket(self, ticket: int) -> Position:
         for position in self.positions():
@@ -1052,21 +1579,42 @@ class SyntiqMT5:
         start, end = self._range(date_from, date_to)
         return self._integer("history_deals_total", start, end)
 
+    def _dispatch(
+        self,
+        operation: str,
+        *args: object,
+        idempotency_key: str | None = None,
+        **kwargs: object,
+    ) -> AdapterReply:
+        """Call the adapter, using the idempotent path when keyed+supported."""
+        adapter = self._adapter
+        if idempotency_key is not None and isinstance(adapter, IdempotentAdapter):
+            return adapter.call_idempotent(operation, idempotency_key, *args, **kwargs)
+        return adapter.call(operation, *args, **kwargs)
+
     def _call(
         self,
         operation: str,
         *args: object,
         **kwargs: object,
     ) -> Any:
+        # ``idempotency_key`` arrives inside kwargs from _model/_call_required;
+        # pop it so it is never forwarded to the MT5 operation itself.
+        key_obj = kwargs.pop("idempotency_key", None)
+        idempotency_key = key_obj if isinstance(key_obj, str) else None
         if operation not in {"initialize", "shutdown"}:
             self._require_active(operation)
-        raw = self._adapter.call(operation, *args, **kwargs)
+        raw = self._dispatch(
+            operation, *args, idempotency_key=idempotency_key, **kwargs
+        )
         self._last_error = raw.error
         if not raw.failed:
             return raw.data
         error = self._adapter_error(operation, raw)
         if self._can_reconnect(operation, raw):
-            return self._retry_after_reconnect(operation, args, kwargs, error)
+            return self._retry_after_reconnect(
+                operation, args, kwargs, error, idempotency_key=idempotency_key
+            )
         raise error
 
     @staticmethod
@@ -1089,6 +1637,8 @@ class SyntiqMT5:
         args: tuple[object, ...],
         kwargs: dict[str, object],
         error: MT5Error,
+        *,
+        idempotency_key: str | None = None,
     ) -> Any:
         """Reconnect, then replay a read-only operation.
 
@@ -1099,7 +1649,9 @@ class SyntiqMT5:
         attempts = max(1, self._reconnect_attempts)
         for _ in range(attempts):
             self._reconnect()
-            raw = self._adapter.call(operation, *args, **kwargs)
+            raw = self._dispatch(
+                operation, *args, idempotency_key=idempotency_key, **kwargs
+            )
             self._last_error = raw.error
             if not raw.failed:
                 return raw.data
@@ -1161,25 +1713,29 @@ class SyntiqMT5:
         """Normalise broker server-clock timestamps on a model to true UTC.
 
         MT5 reports timestamps in the broker's server wall clock encoded as
-        UTC. When :attr:`server_offset` is configured, subtracting it yields
-        true UTC, so ``datetime.now(UTC) - position.time`` measures real elapsed
-        time instead of drifting by the broker offset. With no offset the model
-        is returned unchanged, preserving the pure-UTC contract.
+        UTC. The broker clock converts each field with the offset in effect
+        at that timestamp (a fixed offset, or the IANA offset for zone mode),
+        so ``datetime.now(UTC) - position.time`` measures real elapsed time
+        instead of drifting by the broker offset. With no clock the model is
+        returned unchanged, preserving the pure-UTC contract. ``SymbolTick``
+        has no broker-time fields and always passes through raw.
         """
-        offset = self._server_offset
-        if offset is None:
+        clock = self._clock
+        if clock is None:
             return model
-        seconds = int(offset.total_seconds())
-        milliseconds = seconds * 1000
         updates: dict[str, object] = {}
         for field in _BROKER_TIME_FIELDS.get(type(model), ()):
             value = getattr(model, field, 0)
             if value:
-                updates[field] = int(value) - seconds
+                converted = clock.to_utc(int(value))
+                if converted != int(value):
+                    updates[field] = converted
         for field in _BROKER_TIME_MS_FIELDS.get(type(model), ()):
             value = getattr(model, field, 0)
             if value:
-                updates[field] = int(value) - milliseconds
+                converted = clock.to_utc_ms(int(value))
+                if converted != int(value):
+                    updates[field] = converted
         if not updates:
             return model
         return model.model_copy(update=updates)
@@ -1247,9 +1803,10 @@ class SyntiqMT5:
     def _server_utc(self, value: datetime) -> datetime:
         """Normalize an aware datetime to UTC, then shift to broker server time.
 
-        Applies :meth:`_utc` (which rejects naive datetimes) first, then adds
-        the configured :attr:`_server_offset`. With no offset this is identical
-        to :meth:`_utc`.
+        Applies :meth:`_utc` (which rejects naive datetimes) first, then
+        converts through the broker clock at that instant: adding the fixed
+        :attr:`server_offset`, or the IANA offset in effect at the instant in
+        zone mode. With no clock this is identical to :meth:`_utc`.
 
         Args:
             value: Timezone-aware datetime in true UTC.
@@ -1261,9 +1818,10 @@ class SyntiqMT5:
             ValueError: If ``value`` is naive.
         """
         utc = self._utc(value)
-        if self._server_offset is not None:
-            return utc + self._server_offset
-        return utc
+        clock = self._clock
+        if clock is None:
+            return utc
+        return clock.to_server_datetime(utc)
 
     def _server_range(
         self, start: datetime, end: datetime
@@ -1274,9 +1832,8 @@ class SyntiqMT5:
             raise ValueError("date_from must be before or equal to date_to")
         return normalized
 
-    @classmethod
     def _history_query(
-        cls,
+        self,
         date_from: datetime | None,
         date_to: datetime | None,
         group: str | None,
@@ -1292,7 +1849,10 @@ class SyntiqMT5:
         if has_range:
             if date_from is None or date_to is None:
                 raise ValueError("date_from and date_to must be provided together")
-            start, end = cls._range(date_from, date_to)
+            # History bounds use the same convention as rates/ticks: true-UTC
+            # inputs are converted to broker wall time, matching the true-UTC
+            # normalisation applied to returned Deal/HistoricalOrder times.
+            start, end = self._server_range(date_from, date_to)
             return (start, end), ({"group": group} if group is not None else {})
         if group is not None:
             raise ValueError("group is only valid with date_from and date_to")

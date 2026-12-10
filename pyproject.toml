@@ -1,6 +1,6 @@
 [project]
 name = "syntiq-mt5"
-version = "0.4.0"
+version = "0.5.0"
 description = "A typed, testable Python interface for MetaTrader 5."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -22,9 +22,11 @@ classifiers = [
 dependencies = [
   "MetaTrader5>=5.0.5735; sys_platform == 'win32'",
   "pydantic>=2.12,<3",
+  "tzdata>=2024.1; sys_platform == 'win32'",
 ]
 
 [project.optional-dependencies]
+columnar = ["numpy>=1.26"]
 remote = ["httpx>=0.27"]
 
 [project.scripts]

@@ -58,4 +58,38 @@ class MT5Adapter(Protocol):
         """
 
 
-__all__ = ["AdapterReply", "ErrorInfo", "MT5Adapter"]
+@runtime_checkable
+class IdempotentAdapter(Protocol):
+    """Optional extension for adapters that deduplicate keyed requests.
+
+    The session uses :meth:`call_idempotent` when an ``idempotency_key`` is
+    supplied and the adapter satisfies this protocol (currently only
+    ``RemoteMT5Adapter``, which forwards the key to the bridge). Adapters
+    that do not implement it still work: keyed calls fall back to
+    :meth:`MT5Adapter.call` and reconciliation relies on the deterministic
+    comment tag alone.
+    """
+
+    def call_idempotent(
+        self,
+        operation: str,
+        idempotency_key: str,
+        /,
+        *args: Any,
+        **kwargs: Any,
+    ) -> AdapterReply:
+        """Invoke one operation under an idempotency key.
+
+        Args:
+            operation: Exact function name exposed by the MetaTrader5 package.
+            idempotency_key: Caller key identifying this logical request;
+                retries with the same key and payload must not re-execute.
+            *args: Positional arguments forwarded unchanged to the operation.
+            **kwargs: Keyword arguments forwarded unchanged to the operation.
+
+        Returns:
+            The native value, immediate error state, and adapter failure flags.
+        """
+
+
+__all__ = ["AdapterReply", "ErrorInfo", "IdempotentAdapter", "MT5Adapter"]

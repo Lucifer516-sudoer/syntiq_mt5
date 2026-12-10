@@ -203,12 +203,13 @@ broker state.
 |---|---|
 | `last_error()` is overwritten by the next call — you lose the real error. | Every call captures `last_error()` atomically, locked to the session. |
 | Empty results and failures both look like falsy/`None`. | Empty is an explicit `tuple` (`()`); failures raise typed `MT5Error`. |
-| `copy_rates_range()` / `copy_ticks_range()` shift 2–3 hours live because MT5 timestamps are broker server time, not true UTC. | Optional `server_offset` maps true-UTC inputs to broker server time. |
+| `copy_rates_range()` / `copy_ticks_range()` shift 2–3 hours live because MT5 timestamps are broker server time, not true UTC. | `server_timezone="Europe/Athens"` (IANA) converts per timestamp across DST; fixed `server_offset` + `refresh_server_offset()` covers non-DST brokers. |
 | `candles()` position `0` is the still-forming bar — lookahead bias in backtests. | `candles()` starts at position `1` by default; opt in to `include_current=True`. |
 | `sl=0` / `tp=0` silently mean "no stop" but are indistinguishable from a real zero level. | High-level helpers use `None` for unset stops; `0` is a real, wired level. |
 | Non-finite prices/volumes reach the terminal and fail opaquely. | Pre-flight guard rejects `NaN`/`inf`/`-inf` before the request is sent. |
 | Picking a `OrderFilling` mode the symbol doesn't support rejects the trade. | Filling mode auto-resolves from `symbol_info.filling_mode` (FOK → IOC → RETURN). |
 | Strategy tests need a live MT5 terminal or hand-rolled string-matching fakes. | `InMemoryAdapter` is a typed, stateful test double with call recording and failure injection. |
+| `MetaTrader5` is Windows-only — Linux/macOS clients can't run a local terminal. | `RemoteMT5Adapter` + `syntiq-mt5-bridge` drive a Windows VPS terminal over HTTP/JSON; opt-in idempotency keys make timeout retries safe. |
 | Tests can accidentally close manual (`magic == 0`) trades. | `close_all(*, magic=int)` requires an explicit magic. |
 
 ## Development

@@ -1,6 +1,8 @@
 """Order models for active, historical, and trade request/result data."""
 
 from collections.abc import Mapping
+from datetime import datetime
+from enum import StrEnum
 from types import MappingProxyType
 
 from pydantic import field_validator
@@ -15,6 +17,8 @@ from syntiq_mt5.enums import (
     OrderType,
     TradeAction,
 )
+from syntiq_mt5.history.models import Deal
+from syntiq_mt5.positions.models import Position
 
 
 class Order(MT5Model):
@@ -341,3 +345,50 @@ class TradeCheckResult(_TradeResponse):
     def accepted(self) -> bool:
         """Whether MT5 accepted the request for pre-flight validation."""
         return self.retcode == 0
+
+
+class OrderOutcome(StrEnum):
+    """Strict three-state outcome of reconciling one keyed order."""
+
+    FILLED = "filled"
+    """Fill evidence exists (filled order, deal, or open position)."""
+
+    NOT_FILLED = "not_filled"
+    """A matching order reached a terminal non-filled state and nothing filled."""
+
+    UNKNOWN = "unknown"
+    """No conclusive evidence: no rows, still pending, or ambiguous matches."""
+
+
+class OrderReconciliation(MT5Model):
+    """Broker-state evidence reconciling one idempotency key to an outcome.
+
+    Returned by :meth:`SyntiqMT5.reconcile_order
+    <syntiq_mt5.session.SyntiqMT5.reconcile_order>`.
+
+    Attributes:
+        outcome: ``FILLED``, ``NOT_FILLED``, or ``UNKNOWN`` (strict).
+        idempotency_key: The caller key that was reconciled.
+        tag: The deterministic comment tag derived from that key.
+        reason: Short human-readable explanation of the outcome.
+        historical_orders: Matching terminal orders in the checked window.
+        active_orders: Matching resting (pending) orders right now.
+        deals: Matching deals in the checked window.
+        position: The matching open position, if exactly one matches.
+        filled_volume: Filled amount in lots (deal volumes, order
+            initial-minus-current, or the open position volume).
+        checked_from: Inclusive window start (aware UTC).
+        checked_to: Inclusive window end (aware UTC).
+    """
+
+    outcome: OrderOutcome
+    idempotency_key: str
+    tag: str
+    reason: str
+    historical_orders: tuple[HistoricalOrder, ...] = ()
+    active_orders: tuple[Order, ...] = ()
+    deals: tuple[Deal, ...] = ()
+    position: Position | None = None
+    filled_volume: float = 0.0
+    checked_from: datetime
+    checked_to: datetime

@@ -32,6 +32,7 @@ sentinel used by the native query functions.
 | `MT5PlatformError` | The official native package is unavailable |
 | `MT5CallError` | MT5 returned the documented failure sentinel |
 | `MT5PayloadError` | MT5 returned data that cannot satisfy its model |
+| `MT5TransportError` | Remote transport/auth/protocol failure; keyed sends also carry `idempotency_key` |
 
 All inherit from `MT5Error` and carry `operation`, `code`, and `message`.
 
@@ -55,6 +56,23 @@ response is returned as a `TradeResult`; inspect `retcode` and `is_successful`.
 - `copy_rates_from()` selects bars at or before its timestamp, moving into history.
 - Recent `candles()` exclude native bar position `0` by default because it is
   still forming. Pass `include_current=True` only when that is intentional.
+- MT5 timestamps are broker server wall clock. `server_timezone="<IANA>"`
+  converts every timestamp (and every query bound, history included) with
+  the offset at that instant, which is the DST-safe path; a fixed
+  `server_offset` plus explicit `refresh_server_offset(symbol)` covers
+  non-DST brokers. `symbol_info_tick()` stays raw as the clock probe.
+
+## Remote idempotency layer
+
+Exactly-once execution is impossible without broker support, so recovery is
+layered. An opt-in `idempotency_key` becomes (1) a deterministic comment
+tag the broker preserves, and (2) an `Idempotency-Key` HTTP header the
+bridge dedupes on while it lives. Retrying a timed-out send with the same
+key replays the bridge's cached response instead of submitting twice;
+after a bridge restart, `reconcile_order()` falls back to broker state
+(positions/orders/history by tag) and returns FILLED / NOT_FILLED /
+UNKNOWN. No layer retries automatically: writes cross the adapter seam
+once unless your code asks again with the same key.
 
 ## Threading
 
