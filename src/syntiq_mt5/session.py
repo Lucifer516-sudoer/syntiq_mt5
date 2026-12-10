@@ -23,6 +23,11 @@ from syntiq_mt5._internal.clock import (
     ZoneClock,
     make_clock,
 )
+from syntiq_mt5._internal.idempotency import (
+    idempotency_tag,
+    tagged_comment,
+    validate_idempotency_key,
+)
 from syntiq_mt5._internal.model import MT5Model
 from syntiq_mt5._internal.native import DEFAULT_ADAPTER
 from syntiq_mt5._internal.trading import (
@@ -31,9 +36,9 @@ from syntiq_mt5._internal.trading import (
     validate_request_finiteness,
 )
 from syntiq_mt5.account.models import AccountInfo
-from syntiq_mt5.adapter import AdapterReply, MT5Adapter
+from syntiq_mt5.adapter import AdapterReply, IdempotentAdapter, MT5Adapter
 from syntiq_mt5.connection.models import LoginCredential
-from syntiq_mt5.enums import OrderFilling, OrderType, TradeAction
+from syntiq_mt5.enums import OrderFilling, OrderState, OrderType, TradeAction
 from syntiq_mt5.errors import (
     ErrorInfo,
     MT5CallError,
@@ -48,6 +53,8 @@ from syntiq_mt5.market_book.models import BookEntry
 from syntiq_mt5.orders.models import (
     HistoricalOrder,
     Order,
+    OrderOutcome,
+    OrderReconciliation,
     TradeCheckResult,
     TradeRequest,
     TradeResult,
@@ -836,7 +843,39 @@ class SyntiqMT5:
         validate_request_finiteness(request)
         return self._model("order_check", TradeCheckResult, request.to_native())
 
-    def order_send(self, request: TradeRequest) -> TradeResult:
+    @staticmethod
+    def _validated_key(key: str) -> str:
+        """Validate an idempotency key, raising ``TradeRequestError``."""
+        try:
+            return validate_idempotency_key(key)
+        except ValueError as exc:
+            raise TradeRequestError(str(exc)) from exc
+
+    @staticmethod
+    def _keyed_comment(comment: str, key: str) -> str:
+        """Prefix the deterministic tag onto ``comment`` (never truncate it)."""
+        try:
+            return tagged_comment(comment, key)
+        except ValueError as exc:
+            raise TradeRequestError(str(exc)) from exc
+
+    @staticmethod
+    def _reject_keyed_requotes(idempotency_key: str | None, retries: int) -> None:
+        """Reject keyed sends combined with requote resends.
+
+        A requote resend carries a fresh price/payload, so the same key would
+        either conflict at the bridge or replay the first requote. Keyed
+        callers handle requotes manually with a fresh key after reconciling.
+        """
+        if idempotency_key is not None and retries > 0:
+            raise TradeRequestError(
+                "idempotency_key cannot be combined with max_requote_retries > 0; "
+                "send once with a key, then reconcile or retry with a fresh key"
+            )
+
+    def order_send(
+        self, request: TradeRequest, *, idempotency_key: str | None = None
+    ) -> TradeResult:
         """Submit a trade request and return the broker's complete response.
 
         A returned response can represent rejection or partial execution. Inspect
@@ -844,9 +883,35 @@ class SyntiqMT5:
 
         Runs the finiteness pre-flight guard on the request fields before
         crossing the adapter seam; no ``symbol_info`` call is made here.
+
+        Args:
+            request: Trade request to submit.
+            idempotency_key: Optional caller key. When supplied, a
+                deterministic tag derived from the key is prefixed onto the
+                MT5 comment (validated against the 31-character/byte limit
+                before any adapter call) and, for adapters implementing
+                :class:`IdempotentAdapter`, forwarded to the bridge so a
+                same-key retry cannot execute twice. Transport failures
+                carry the key on ``MT5TransportError.idempotency_key``;
+                recover the broker outcome with :meth:`reconcile_order`.
         """
-        validate_request_finiteness(request)
-        return self._model("order_send", TradeResult, request.to_native())
+        if idempotency_key is not None:
+            keyed = request.model_copy(
+                update={
+                    "comment": self._keyed_comment(request.comment, idempotency_key)
+                }
+            )
+        else:
+            keyed = request
+        validate_request_finiteness(keyed)
+        if idempotency_key is None:
+            return self._model("order_send", TradeResult, keyed.to_native())
+        return self._model(
+            "order_send",
+            TradeResult,
+            keyed.to_native(),
+            idempotency_key=idempotency_key,
+        )
 
     def _market_deal(
         self,
@@ -860,6 +925,7 @@ class SyntiqMT5:
         comment: str = "",
         deviation: int = _DEFAULT_DEVIATION,
         filling: OrderFilling | None = None,
+        idempotency_key: str | None = None,
         max_requote_retries: int = 0,
     ) -> TradeResult:
         """Execute a market BUY or SELL and return :class:`TradeResult`.
@@ -871,10 +937,12 @@ class SyntiqMT5:
         When ``max_requote_retries`` is positive, a broker requote/price-changed
         answer re-fetches the tick and resends, at most that many times. Any
         other retcode — including timeouts and connection loss — is returned
-        after a single send.
+        after a single send. ``idempotency_key`` cannot be combined with
+        positive requote retries (each resend is a different payload).
         """
         if max_requote_retries < 0:
             raise ValueError("max_requote_retries must be non-negative")
+        self._reject_keyed_requotes(idempotency_key, max_requote_retries)
         info = self.symbol_info(symbol)
         stop_loss = self._positive_stop(sl)
         take_profit = self._positive_stop(tp)
@@ -896,7 +964,7 @@ class SyntiqMT5:
                 comment=comment,
             )
             normalized = normalize_trade_request(request, info, filling=filling)
-            result = self.order_send(normalized)
+            result = self.order_send(normalized, idempotency_key=idempotency_key)
             if (
                 attempt >= max_requote_retries
                 or result.retcode not in _REQUOTE_RETCODES
@@ -926,6 +994,7 @@ class SyntiqMT5:
         comment: str = "",
         deviation: int = _DEFAULT_DEVIATION,
         filling: OrderFilling | None = None,
+        idempotency_key: str | None = None,
         max_requote_retries: int = 0,
     ) -> TradeResult:
         """Place a market BUY and return :class:`TradeResult`.
@@ -934,6 +1003,8 @@ class SyntiqMT5:
         volume/price validation, and auto-resolved filling when none is forced.
         ``max_requote_retries`` (default ``0``) opts into bounded resends on
         requote/price-changed answers, each with a freshly fetched ask.
+        ``idempotency_key`` (opt-in, see :meth:`order_send`) cannot be
+        combined with positive requote retries.
         """
         return self._market_deal(
             OrderType.BUY,
@@ -945,6 +1016,7 @@ class SyntiqMT5:
             comment=comment,
             deviation=deviation,
             filling=filling,
+            idempotency_key=idempotency_key,
             max_requote_retries=max_requote_retries,
         )
 
@@ -959,6 +1031,7 @@ class SyntiqMT5:
         comment: str = "",
         deviation: int = _DEFAULT_DEVIATION,
         filling: OrderFilling | None = None,
+        idempotency_key: str | None = None,
         max_requote_retries: int = 0,
     ) -> TradeResult:
         """Place a market SELL and return :class:`TradeResult`.
@@ -967,6 +1040,8 @@ class SyntiqMT5:
         volume/price validation, and auto-resolved filling when none is forced.
         ``max_requote_retries`` (default ``0``) opts into bounded resends on
         requote/price-changed answers, each with a freshly fetched bid.
+        ``idempotency_key`` (opt-in, see :meth:`order_send`) cannot be
+        combined with positive requote retries.
         """
         return self._market_deal(
             OrderType.SELL,
@@ -978,6 +1053,7 @@ class SyntiqMT5:
             comment=comment,
             deviation=deviation,
             filling=filling,
+            idempotency_key=idempotency_key,
             max_requote_retries=max_requote_retries,
         )
 
@@ -987,6 +1063,7 @@ class SyntiqMT5:
         *,
         deviation: int = _DEFAULT_DEVIATION,
         comment: str = "",
+        idempotency_key: str | None = None,
         max_requote_retries: int = 0,
     ) -> TradeResult:
         """Close an open position by ticket and return :class:`TradeResult`.
@@ -995,10 +1072,13 @@ class SyntiqMT5:
         current market price (bid to close a buy, ask to close a sell).
         ``max_requote_retries`` (default ``0``) opts into bounded resends on
         requote/price-changed answers, each with a freshly fetched quote.
+        ``idempotency_key`` (opt-in, see :meth:`order_send`) cannot be
+        combined with positive requote retries.
         Raises :class:`ValueError` when no open position matches ``ticket``.
         """
         if max_requote_retries < 0:
             raise ValueError("max_requote_retries must be non-negative")
+        self._reject_keyed_requotes(idempotency_key, max_requote_retries)
         position = self._position_by_ticket(ticket)
         info = self.symbol_info(position.symbol)
         close_type = OrderType.SELL if position.is_buy else OrderType.BUY
@@ -1021,7 +1101,7 @@ class SyntiqMT5:
                 comment=comment,
             )
             normalized = normalize_trade_request(request, info)
-            result = self.order_send(normalized)
+            result = self.order_send(normalized, idempotency_key=idempotency_key)
             if (
                 attempt >= max_requote_retries
                 or result.retcode not in _REQUOTE_RETCODES
@@ -1035,22 +1115,238 @@ class SyntiqMT5:
         magic: int,
         deviation: int = _DEFAULT_DEVIATION,
         comment: str = "",
+        idempotency_key: str | None = None,
     ) -> tuple[TradeResult, ...]:
         """Close every open position whose ``magic`` matches.
 
         ``magic`` is required and keyword-only so bots cannot accidentally
         close manual trades (which use ``magic == 0``) unless explicitly
         intended. Returns an empty tuple when no position matches.
+
+        With ``idempotency_key``, each position is closed under the derived
+        key ``f"{key}:{ticket}"`` (one base key cannot cover several distinct
+        orders). Partial-timeout recovery: if a close times out, the raised
+        ``MT5TransportError.idempotency_key`` names the failed ticket's
+        derived key — reconcile that ticket with :meth:`reconcile_order`,
+        then call ``close_all`` again with a *fresh* base key; positions
+        already closed are skipped because the open set is recomputed.
         """
+        if idempotency_key is not None:
+            self._validated_key(idempotency_key)
         results: list[TradeResult] = []
         for position in self.positions():
             if position.magic == magic:
+                derived = (
+                    f"{idempotency_key}:{position.ticket}"
+                    if idempotency_key is not None
+                    else None
+                )
                 results.append(
                     self.close_position(
-                        position.ticket, deviation=deviation, comment=comment
+                        position.ticket,
+                        deviation=deviation,
+                        comment=comment,
+                        idempotency_key=derived,
                     )
                 )
         return tuple(results)
+
+    def reconcile_order(
+        self,
+        idempotency_key: str,
+        *,
+        magic: int | None = None,
+        symbol: str | None = None,
+        since: datetime | None = None,
+        until: datetime | None = None,
+    ) -> OrderReconciliation:
+        """Reconcile a keyed order's broker outcome after an unknown result.
+
+        Intended for recovering from ``MT5TransportError`` (or any lost
+        response) on a keyed :meth:`order_send`: the deterministic comment
+        tag is looked up across historical orders/deals in the window, plus
+        currently active orders and open positions. This helper is scoped to
+        market orders (an immediate fill, rejection, or still-resting
+        pending order); it never consults the bridge replay cache.
+
+        The default window is ``now - 1h`` to ``now + 5min`` (the forward
+        buffer tolerates VPS clock skew); pass ``since`` as the submit time
+        for older retries. Matching is by tag in the comment, narrowed by
+        ``magic``/exact ``symbol`` when supplied. With no tag match but
+        ``magic``/``symbol`` supplied, a *unique* magic/symbol row may be
+        used as fallback evidence; several fallback rows stay ``UNKNOWN``.
+
+        Outcomes are strict: ``FILLED`` needs fill evidence (filled order,
+        deal, or the open position; a partial fill still counts, with
+        ``filled_volume`` reporting the amount); ``NOT_FILLED`` needs a
+        matching order in a terminal non-filled state (canceled, rejected,
+        or expired) and no fills; everything else — no rows, a still-resting
+        pending order (named in ``reason``), or ambiguous/mixed evidence —
+        is ``UNKNOWN``. Query errors propagate rather than masquerading as
+        an outcome. For SLTP/modify sends the filled historical order is
+        the success signal; without one the result is ``UNKNOWN``.
+
+        Args:
+            idempotency_key: The exact key used for the original send.
+            magic: Optional magic filter applied to every matched row.
+            symbol: Optional exact symbol filter.
+            since: Inclusive window start (aware datetime).
+            until: Inclusive window end (aware datetime).
+
+        Raises:
+            TradeRequestError: If the key is invalid.
+            ValueError: If a bound is naive or the window is inverted.
+        """
+        key = self._validated_key(idempotency_key)
+        tag = idempotency_tag(key)
+        now = datetime.now(UTC)
+        checked_from = (
+            self._utc(since) if since is not None else now - timedelta(hours=1)
+        )
+        checked_to = (
+            self._utc(until) if until is not None else now + timedelta(minutes=5)
+        )
+        if checked_from > checked_to:
+            raise ValueError("since must be before or equal to until")
+        start_ts = int(checked_from.timestamp())
+        end_ts = int(checked_to.timestamp())
+
+        def in_window(epoch: int) -> bool:
+            return start_ts <= epoch <= end_ts
+
+        def passes(row_magic: int, row_symbol: str) -> bool:
+            if magic is not None and row_magic != magic:
+                return False
+            return symbol is None or row_symbol == symbol
+
+        historical = self.history_orders_get(date_from=checked_from, date_to=checked_to)
+        deals = self.history_deals_get(date_from=checked_from, date_to=checked_to)
+        active = self.orders_get()
+        open_positions = self.positions()
+
+        def collect(
+            by_tag: bool,
+        ) -> tuple[
+            tuple[HistoricalOrder, ...],
+            tuple[Order, ...],
+            tuple[Deal, ...],
+            tuple[Position, ...],
+        ]:
+            def keep(comment: str, row_magic: int, row_symbol: str) -> bool:
+                if by_tag and tag not in comment:
+                    return False
+                return passes(row_magic, row_symbol)
+
+            return (
+                tuple(
+                    row
+                    for row in historical
+                    if keep(row.comment, row.magic, row.symbol)
+                ),
+                tuple(
+                    row
+                    for row in active
+                    if in_window(row.time_setup)
+                    and keep(row.comment, row.magic, row.symbol)
+                ),
+                tuple(row for row in deals if keep(row.comment, row.magic, row.symbol)),
+                tuple(
+                    row
+                    for row in open_positions
+                    if in_window(row.time) and keep(row.comment, row.magic, row.symbol)
+                ),
+            )
+
+        matched_hist, matched_active, matched_deals, matched_positions = collect(True)
+        ambiguous_fallback = False
+        if not (
+            matched_hist or matched_active or matched_deals or matched_positions
+        ) and (magic is not None or symbol is not None):
+            fb_hist, fb_active, fb_deals, fb_positions = collect(False)
+            fallback_total = (
+                len(fb_hist) + len(fb_active) + len(fb_deals) + len(fb_positions)
+            )
+            if fallback_total == 1:
+                matched_hist, matched_active = fb_hist, fb_active
+                matched_deals, matched_positions = fb_deals, fb_positions
+            elif fallback_total > 1:
+                matched_hist, matched_active = fb_hist, fb_active
+                matched_deals, matched_positions = fb_deals, fb_positions
+                ambiguous_fallback = True
+
+        filled_orders = tuple(
+            row for row in matched_hist if row.state == OrderState.FILLED
+        )
+        terminal_orders = tuple(
+            row
+            for row in matched_hist
+            if row.state
+            in (OrderState.CANCELED, OrderState.REJECTED, OrderState.EXPIRED)
+        )
+        filled_deals = tuple(row for row in matched_deals if row.volume > 0)
+        if matched_deals:
+            filled_volume = sum(row.volume for row in matched_deals)
+        elif filled_orders:
+            filled_volume = sum(
+                max(0.0, row.volume_initial - row.volume_current)
+                for row in filled_orders
+            )
+        elif len(matched_positions) == 1:
+            filled_volume = matched_positions[0].volume
+        else:
+            filled_volume = 0.0
+
+        if ambiguous_fallback:
+            outcome = OrderOutcome.UNKNOWN
+            reason = "multiple fallback matches for magic/symbol; outcome is ambiguous"
+        elif filled_deals:
+            outcome = OrderOutcome.FILLED
+            reason = "matching deal(s) filled in the checked window"
+        elif filled_orders and terminal_orders:
+            outcome = OrderOutcome.UNKNOWN
+            reason = "mixed fill and terminal-reject evidence for the same tag"
+        elif filled_orders:
+            outcome = OrderOutcome.FILLED
+            reason = "matching historical order is FILLED"
+        elif terminal_orders and not matched_positions:
+            outcome = OrderOutcome.NOT_FILLED
+            reason = "matching order reached a terminal non-filled state"
+        elif terminal_orders:
+            outcome = OrderOutcome.UNKNOWN
+            reason = "terminal non-filled order but a matching position is open"
+        elif len(matched_positions) == 1:
+            outcome = OrderOutcome.FILLED
+            reason = "matching position is open"
+        elif matched_active:
+            pending = matched_active[0]
+            outcome = OrderOutcome.UNKNOWN
+            reason = (
+                f"matching order {pending.ticket} is still resting "
+                f"({pending.state.name}); not yet filled or rejected"
+            )
+        elif len(matched_positions) > 1:
+            outcome = OrderOutcome.UNKNOWN
+            reason = "multiple matching open positions; outcome is ambiguous"
+        elif matched_hist or matched_deals:
+            outcome = OrderOutcome.UNKNOWN
+            reason = "matching rows exist but carry no conclusive outcome"
+        else:
+            outcome = OrderOutcome.UNKNOWN
+            reason = "no matching orders, deals, or positions in the checked window"
+
+        return OrderReconciliation(
+            outcome=outcome,
+            idempotency_key=key,
+            tag=tag,
+            reason=reason,
+            historical_orders=matched_hist,
+            active_orders=matched_active,
+            deals=matched_deals,
+            position=matched_positions[0] if len(matched_positions) == 1 else None,
+            filled_volume=filled_volume,
+            checked_from=checked_from,
+            checked_to=checked_to,
+        )
 
     def _position_by_ticket(self, ticket: int) -> Position:
         for position in self.positions():
@@ -1150,21 +1446,42 @@ class SyntiqMT5:
         start, end = self._range(date_from, date_to)
         return self._integer("history_deals_total", start, end)
 
+    def _dispatch(
+        self,
+        operation: str,
+        *args: object,
+        idempotency_key: str | None = None,
+        **kwargs: object,
+    ) -> AdapterReply:
+        """Call the adapter, using the idempotent path when keyed+supported."""
+        adapter = self._adapter
+        if idempotency_key is not None and isinstance(adapter, IdempotentAdapter):
+            return adapter.call_idempotent(operation, idempotency_key, *args, **kwargs)
+        return adapter.call(operation, *args, **kwargs)
+
     def _call(
         self,
         operation: str,
         *args: object,
         **kwargs: object,
     ) -> Any:
+        # ``idempotency_key`` arrives inside kwargs from _model/_call_required;
+        # pop it so it is never forwarded to the MT5 operation itself.
+        key_obj = kwargs.pop("idempotency_key", None)
+        idempotency_key = key_obj if isinstance(key_obj, str) else None
         if operation not in {"initialize", "shutdown"}:
             self._require_active(operation)
-        raw = self._adapter.call(operation, *args, **kwargs)
+        raw = self._dispatch(
+            operation, *args, idempotency_key=idempotency_key, **kwargs
+        )
         self._last_error = raw.error
         if not raw.failed:
             return raw.data
         error = self._adapter_error(operation, raw)
         if self._can_reconnect(operation, raw):
-            return self._retry_after_reconnect(operation, args, kwargs, error)
+            return self._retry_after_reconnect(
+                operation, args, kwargs, error, idempotency_key=idempotency_key
+            )
         raise error
 
     @staticmethod
@@ -1187,6 +1504,8 @@ class SyntiqMT5:
         args: tuple[object, ...],
         kwargs: dict[str, object],
         error: MT5Error,
+        *,
+        idempotency_key: str | None = None,
     ) -> Any:
         """Reconnect, then replay a read-only operation.
 
@@ -1197,7 +1516,9 @@ class SyntiqMT5:
         attempts = max(1, self._reconnect_attempts)
         for _ in range(attempts):
             self._reconnect()
-            raw = self._adapter.call(operation, *args, **kwargs)
+            raw = self._dispatch(
+                operation, *args, idempotency_key=idempotency_key, **kwargs
+            )
             self._last_error = raw.error
             if not raw.failed:
                 return raw.data

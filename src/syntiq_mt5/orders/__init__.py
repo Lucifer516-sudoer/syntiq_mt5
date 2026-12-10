@@ -3,6 +3,8 @@
 from syntiq_mt5.orders.models import (
     HistoricalOrder,
     Order,
+    OrderOutcome,
+    OrderReconciliation,
     TradeCheckResult,
     TradeRequest,
     TradeResult,
@@ -11,6 +13,8 @@ from syntiq_mt5.orders.models import (
 __all__ = [
     "HistoricalOrder",
     "Order",
+    "OrderOutcome",
+    "OrderReconciliation",
     "TradeCheckResult",
     "TradeRequest",
     "TradeResult",

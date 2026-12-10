@@ -58,4 +58,25 @@ class MT5TransportError(MT5Error):
     authentication, and protocol failures. Genuine MT5-level failures
     (rejection sentinels) still surface as :class:`MT5CallError` through
     :meth:`syntiq_mt5.session.SyntiqMT5._call`.
+
+    Attributes:
+        operation: Native MT5 operation that failed.
+        code: Native or wrapper-specific failure code.
+        message: Human-readable failure description.
+        idempotency_key: The caller-supplied idempotency key of the failed
+            request, or ``None`` for unkeyed calls. Set on every transport,
+            HTTP-status, and protocol failure of a keyed call so the caller
+            can retry with the same key or reconcile the broker outcome.
     """
+
+    def __init__(
+        self,
+        operation: str,
+        code: int,
+        message: str,
+        *,
+        idempotency_key: str | None = None,
+    ) -> None:
+        """Initialize a transport failure, optionally carrying its key."""
+        super().__init__(operation, code, message)
+        self.idempotency_key = idempotency_key

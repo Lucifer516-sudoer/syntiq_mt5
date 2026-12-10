@@ -37,8 +37,21 @@ __all__ = ["RemoteMT5Adapter"]
 
 # Transport/protocol error codes (negative, outside the MT5/http range so they
 # never collide with a real MT5 retcode or HTTP status).
-_ERR_TRANSPORT = -32000  # connect refused / timeout / network
+_ERR_TRANSPORT = -32000  # connect refused / timeout / network / bridge_busy
 _ERR_PROTOCOL = -32001  # non-JSON / unexpected response body
+_ERR_IDEMPOTENCY_CONFLICT = -32010  # key reused with a different payload
+_ERR_IDEMPOTENCY_IN_PROGRESS = -32011  # same key still executing on the bridge
+_ERR_IDEMPOTENCY_INVALID = -32012  # invalid key / idempotency unsupported
+_ERR_IDEMPOTENCY_CACHE_FULL = -32013  # bridge replay cache at capacity
+
+_BRIDGE_ERROR_CODES = {
+    "idempotency_conflict": _ERR_IDEMPOTENCY_CONFLICT,
+    "idempotency_in_progress": _ERR_IDEMPOTENCY_IN_PROGRESS,
+    "invalid_idempotency_key": _ERR_IDEMPOTENCY_INVALID,
+    "idempotency_not_supported": _ERR_IDEMPOTENCY_INVALID,
+    "idempotency_cache_full": _ERR_IDEMPOTENCY_CACHE_FULL,
+    "bridge_busy": _ERR_TRANSPORT,
+}
 
 _INSTALL_HINT = 'pip install "syntiq-mt5[remote]"'
 
@@ -50,6 +63,10 @@ class RemoteMT5Adapter:
     retries (not even on ``order_send``), so a timeout leaves the broker
     outcome unknown and the caller must reconcile via
     :meth:`SyntiqMT5.positions` / :meth:`SyntiqMT5.history_deals_get`.
+    :meth:`call_idempotent` additionally sends an ``Idempotency-Key`` header
+    so an explicit same-key retry replays the bridge's cached response
+    instead of submitting twice; failures carry the key on
+    :class:`MT5TransportError` for correlation.
 
     Args:
         base_url: Bridge base URL, e.g. ``"http://127.0.0.1:8765"``.
@@ -132,8 +149,43 @@ class RemoteMT5Adapter:
 
         There is no automatic retry.
         """
+        return self._request(operation, args, kwargs, idempotency_key=None)
+
+    def call_idempotent(
+        self,
+        operation: str,
+        idempotency_key: str,
+        /,
+        *args: Any,
+        **kwargs: Any,
+    ) -> AdapterReply:
+        """Invoke one operation under an ``Idempotency-Key`` header.
+
+        Identical to :meth:`call` except the bridge deduplicates retries:
+        the same key and payload replay the first completed response instead
+        of re-executing, while the first attempt is still running the bridge
+        answers ``409``. Exactly one HTTP request is made either way; the
+        retry decision stays with the caller. Any transport failure carries
+        ``idempotency_key`` on the raised :class:`MT5TransportError`.
+        """
+        return self._request(operation, args, kwargs, idempotency_key=idempotency_key)
+
+    def _request(
+        self,
+        operation: str,
+        args: tuple[Any, ...],
+        kwargs: dict[str, Any],
+        *,
+        idempotency_key: str | None,
+    ) -> AdapterReply:
+        """Send one ``POST /call`` and map the reply, attaching the key."""
         if self._closed:
-            raise MT5TransportError(operation, _ERR_TRANSPORT, "adapter is closed")
+            raise MT5TransportError(
+                operation,
+                _ERR_TRANSPORT,
+                "adapter is closed",
+                idempotency_key=idempotency_key,
+            )
 
         body = {
             "operation": operation,
@@ -141,21 +193,33 @@ class RemoteMT5Adapter:
             "kwargs": {key: encode(value) for key, value in kwargs.items()},
         }
         headers = {"Authorization": f"Bearer {self._token}"}
+        if idempotency_key is not None:
+            headers["Idempotency-Key"] = idempotency_key
 
         try:
             response = self._client.post("/call", json=body, headers=headers)
         except httpx.HTTPError as exc:
-            raise MT5TransportError(operation, _ERR_TRANSPORT, str(exc)) from exc
+            raise MT5TransportError(
+                operation,
+                _ERR_TRANSPORT,
+                str(exc),
+                idempotency_key=idempotency_key,
+            ) from exc
 
         if response.status_code >= 400:
-            message = self._extract_message(response)
-            raise MT5TransportError(operation, response.status_code, message)
+            code, message = self._map_error_response(response)
+            raise MT5TransportError(
+                operation, code, message, idempotency_key=idempotency_key
+            )
 
         try:
             envelope = response.json()
         except (ValueError, TypeError) as exc:
             raise MT5TransportError(
-                operation, _ERR_PROTOCOL, f"non-JSON response body: {exc}"
+                operation,
+                _ERR_PROTOCOL,
+                f"non-JSON response body: {exc}",
+                idempotency_key=idempotency_key,
             ) from exc
 
         error = envelope.get("error", {}) or {}
@@ -175,14 +239,31 @@ class RemoteMT5Adapter:
         )
 
     @staticmethod
-    def _extract_message(response: httpx.Response) -> str:
-        """Best-effort extraction of a human message from an error response."""
+    def _map_error_response(response: httpx.Response) -> tuple[int, str]:
+        """Map an HTTP error response to a (code, message) pair.
+
+        Bridge idempotency errors carry a string code
+        (``idempotency_conflict`` etc.) which maps to the ``-3201x`` range;
+        ``bridge_busy`` maps to the transport code. Everything else keeps
+        the historical behaviour of surfacing the HTTP status as the code.
+        """
+        status = response.status_code
         try:
             body = response.json()
-            error = body.get("error", {}) if isinstance(body, dict) else {}
-            return str(error.get("message", response.status_code))
-        except (ValueError, TypeError, AttributeError):
-            return str(response.status_code)
+        except (ValueError, TypeError):
+            return status, str(status)
+        if not isinstance(body, dict):
+            return status, str(status)
+        error = body.get("error")
+        if isinstance(error, dict):
+            code_name = str(error.get("code", ""))
+            message = str(error.get("message", status))
+        elif isinstance(error, str):
+            code_name = error
+            message = error
+        else:
+            return status, str(status)
+        return _BRIDGE_ERROR_CODES.get(code_name, status), message
 
     def close(self) -> None:
         """Close the underlying HTTP client. Idempotent."""

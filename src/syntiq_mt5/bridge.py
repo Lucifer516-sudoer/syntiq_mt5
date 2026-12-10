@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import hmac
 import json
+import math
 import threading
 from collections.abc import Mapping
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -40,9 +41,21 @@ from typing import Any, cast
 from urllib.parse import parse_qs, urlsplit
 
 from syntiq_mt5._internal.codec import decode, encode
+from syntiq_mt5._internal.idempotency import (
+    BeginKind,
+    IdempotencyCache,
+    request_fingerprint,
+    validate_idempotency_key,
+)
 
 DEFAULT_LOCK_TIMEOUT = 5.0
 """Seconds a request waits for the terminal lock before returning ``503``."""
+
+DEFAULT_IDEMPOTENCY_TTL = 600.0
+"""Seconds a completed keyed ``order_send`` response replays. ``0`` disables."""
+
+DEFAULT_IDEMPOTENCY_MAX_ENTRIES = 1024
+"""Maximum live entries in the bridge idempotency cache."""
 
 _CONNECTION_TIMEOUT = 30.0
 """Per-connection socket timeout; stalled clients cannot pin a thread forever."""
@@ -103,6 +116,10 @@ class _BridgeServer(ThreadingHTTPServer):
     backend: Any
     lock: threading.RLock
     lock_timeout: float
+    # Idempotency cache with its OWN lock, separate from the backend lock:
+    # duplicate in-flight keys must 409 immediately, never block behind the
+    # terminal call. ``None`` disables the feature (TTL 0).
+    idempotency_cache: IdempotencyCache | None
 
 
 class _BridgeHandler(BaseHTTPRequestHandler):
@@ -122,22 +139,57 @@ class _BridgeHandler(BaseHTTPRequestHandler):
 
     # -- low-level response helpers -------------------------------------
 
-    def _send_json(self, status: int, body: dict[str, object]) -> None:
+    def _send_json(
+        self,
+        status: int,
+        body: dict[str, object],
+        headers: Mapping[str, str] | None = None,
+    ) -> None:
         """Write a JSON response, swallowing disconnects.
 
         A client that times out or resets mid-response must never produce a
         ``BrokenPipeError`` traceback (Windows reports it as ``WinError 10054``)
         or kill the handler thread.
         """
-        payload = json.dumps(body).encode("utf-8")
+        self._send_body(status, json.dumps(body).encode("utf-8"), headers)
+
+    def _send_raw(
+        self,
+        status: int,
+        payload: str,
+        headers: Mapping[str, str] | None = None,
+    ) -> None:
+        """Replay an exact cached JSON body byte-for-byte."""
+        self._send_body(status, payload.encode("utf-8"), headers)
+
+    def _send_body(
+        self,
+        status: int,
+        payload: bytes,
+        headers: Mapping[str, str] | None = None,
+    ) -> None:
         try:
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(payload)))
+            for name, value in (headers or {}).items():
+                self.send_header(name, value)
             self.end_headers()
             self.wfile.write(payload)
         except (BrokenPipeError, ConnectionResetError, OSError):
             return
+
+    def _idempotency_error(
+        self,
+        status: int,
+        code_name: str,
+        message: str,
+        headers: Mapping[str, str] | None = None,
+    ) -> None:
+        """Send a structured idempotency error the remote adapter maps to -3201x."""
+        self._send_json(
+            status, {"error": {"code": code_name, "message": message}}, headers
+        )
 
     def _read_body(self) -> bytes:
         length = int(self.headers.get("Content-Length", 0) or 0)
@@ -234,12 +286,75 @@ class _BridgeHandler(BaseHTTPRequestHandler):
         backend: Any = server.backend
         lock: threading.RLock = server.lock
         lock_timeout: float = server.lock_timeout
+        cache = server.idempotency_cache
+
+        # Idempotency claim BEFORE the backend lock: the cache has its own
+        # lock, so a duplicate of an in-flight key is answered 409 at once
+        # instead of queueing behind the terminal call.
+        pending_key: str | None = None
+        pending_fingerprint = ""
+        idempotency_key = self.headers.get("Idempotency-Key")
+        if idempotency_key is not None:
+            if operation != "order_send":
+                self._idempotency_error(
+                    400,
+                    "idempotency_not_supported",
+                    "Idempotency-Key is only accepted for order_send",
+                )
+                return
+            if cache is None:
+                self._idempotency_error(
+                    400,
+                    "idempotency_not_supported",
+                    "idempotency is disabled on this bridge (TTL 0)",
+                )
+                return
+            try:
+                validate_idempotency_key(idempotency_key)
+                fingerprint = request_fingerprint(
+                    operation, decoded_args, decoded_kwargs
+                )
+            except (TypeError, ValueError) as exc:
+                self._idempotency_error(
+                    400, "invalid_idempotency_key", f"invalid Idempotency-Key: {exc}"
+                )
+                return
+            decision = cache.begin(idempotency_key, fingerprint)
+            if decision.kind is BeginKind.REPLAY:
+                self._send_raw(
+                    decision.status, decision.body, {"Idempotent-Replay": "true"}
+                )
+                return
+            if decision.kind is BeginKind.IN_FLIGHT:
+                self._idempotency_error(
+                    409,
+                    "idempotency_in_progress",
+                    f"request with key {idempotency_key!r} is still executing",
+                    {"Retry-After": "1"},
+                )
+                return
+            if decision.kind is BeginKind.CONFLICT:
+                self._idempotency_error(
+                    409,
+                    "idempotency_conflict",
+                    f"key {idempotency_key!r} was already used with a different payload",
+                )
+                return
+            if decision.kind is BeginKind.FULL:
+                self._idempotency_error(
+                    503, "idempotency_cache_full", "idempotency cache is full"
+                )
+                return
+            pending_key = idempotency_key
+            pending_fingerprint = fingerprint
 
         # Bounded backpressure: never queue an operation behind a slow one.
         # Rejecting before the backend runs avoids stale "zombie" executions
         # (for example a delayed ``order_send``) landing after the client gave
         # up, and keeps the caller's retry policy in charge.
         if not lock.acquire(timeout=lock_timeout):
+            if pending_key is not None and cache is not None:
+                cache.abort(pending_key)
             self._send_json(503, {"error": "bridge_busy"})
             return
         try:
@@ -247,22 +362,32 @@ class _BridgeHandler(BaseHTTPRequestHandler):
             result = function(*decoded_args, **decoded_kwargs)
             code, message = backend.last_error()
         except Exception as exc:
-            self._error(
-                500,
-                500,
-                f"backend {operation} raised {type(exc).__name__}: {exc}",
-            )
+            error_body: dict[str, object] = {
+                "error": {
+                    "code": 500,
+                    "message": f"backend {operation} raised {type(exc).__name__}: {exc}",
+                }
+            }
+            if pending_key is not None and cache is not None:
+                cache.complete(
+                    pending_key,
+                    pending_fingerprint,
+                    500,
+                    json.dumps(error_body),
+                )
+            self._send_json(500, error_body)
             return
         finally:
             lock.release()
 
-        self._send_json(
-            200,
-            {
-                "value": encode(result),
-                "error": {"code": int(code), "message": str(message)},
-            },
-        )
+        success_body: dict[str, object] = {
+            "value": encode(result),
+            "error": {"code": int(code), "message": str(message)},
+        }
+        payload = json.dumps(success_body)
+        if pending_key is not None and cache is not None:
+            cache.complete(pending_key, pending_fingerprint, 200, payload)
+        self._send_raw(200, payload)
 
 
 def _is_connected(info: object) -> bool:
@@ -286,6 +411,8 @@ def create_bridge_server(
     token: str,
     backend: Any | None = None,
     lock_timeout: float = DEFAULT_LOCK_TIMEOUT,
+    idempotency_ttl: float = DEFAULT_IDEMPOTENCY_TTL,
+    idempotency_max_entries: int = DEFAULT_IDEMPOTENCY_MAX_ENTRIES,
 ) -> ThreadingHTTPServer:
     """Create (but do not start) a bridge server bound to ``host:port``.
 
@@ -300,11 +427,28 @@ def create_bridge_server(
             answering ``503 {"error": "bridge_busy"}``. Rejection happens
             before the backend is invoked, so no operation runs after the
             client has given up.
+        idempotency_ttl: Seconds a completed keyed ``order_send`` response
+            replays for same-key retries. ``0`` disables idempotency (keyed
+            requests are rejected with 400). The cache is in-memory only:
+            a bridge restart loses it and callers must reconcile.
+        idempotency_max_entries: Maximum live cache entries.
 
     Returns:
         A configured :class:`_BridgeServer`. Call ``serve_forever()``
         to start accepting connections.
+
+    Raises:
+        ValueError: If ``idempotency_ttl`` is negative/non-finite or
+            ``idempotency_max_entries`` is not positive.
     """
+    if not math.isfinite(idempotency_ttl) or idempotency_ttl < 0:
+        raise ValueError(
+            f"idempotency_ttl must be a finite non-negative number, got {idempotency_ttl!r}"
+        )
+    if idempotency_max_entries <= 0:
+        raise ValueError(
+            f"idempotency_max_entries must be positive, got {idempotency_max_entries!r}"
+        )
     if backend is None:
         backend = import_module("MetaTrader5")
 
@@ -313,6 +457,11 @@ def create_bridge_server(
     server.backend = backend
     server.lock = threading.RLock()
     server.lock_timeout = lock_timeout
+    server.idempotency_cache = (
+        None
+        if idempotency_ttl == 0
+        else IdempotencyCache(ttl=idempotency_ttl, max_entries=idempotency_max_entries)
+    )
     return server
 
 
@@ -321,7 +470,9 @@ def main() -> None:
 
     Reads ``SYNTIQ_BRIDGE_HOST`` (default ``127.0.0.1``),
     ``SYNTIQ_BRIDGE_PORT`` (default ``8765``),
-    ``SYNTIQ_BRIDGE_LOCK_TIMEOUT`` (default ``5.0`` seconds), and
+    ``SYNTIQ_BRIDGE_LOCK_TIMEOUT`` (default ``5.0`` seconds),
+    ``SYNTIQ_BRIDGE_IDEMPOTENCY_TTL`` (default ``600`` seconds; ``0`` disables),
+    ``SYNTIQ_BRIDGE_IDEMPOTENCY_MAX`` (default ``1024`` entries), and
     ``SYNTIQ_BRIDGE_TOKEN`` (required).  Fails fast on startup if the token is
     missing or empty, before binding any port.
     """
@@ -329,10 +480,24 @@ def main() -> None:
     import sys
 
     host = os.environ.get("SYNTIQ_BRIDGE_HOST", "127.0.0.1")
-    port = int(os.environ.get("SYNTIQ_BRIDGE_PORT", "8765"))
-    lock_timeout = float(
-        os.environ.get("SYNTIQ_BRIDGE_LOCK_TIMEOUT", str(DEFAULT_LOCK_TIMEOUT))
-    )
+    try:
+        port = int(os.environ.get("SYNTIQ_BRIDGE_PORT", "8765"))
+        lock_timeout = float(
+            os.environ.get("SYNTIQ_BRIDGE_LOCK_TIMEOUT", str(DEFAULT_LOCK_TIMEOUT))
+        )
+        idempotency_ttl = float(
+            os.environ.get(
+                "SYNTIQ_BRIDGE_IDEMPOTENCY_TTL", str(DEFAULT_IDEMPOTENCY_TTL)
+            )
+        )
+        idempotency_max_entries = int(
+            os.environ.get(
+                "SYNTIQ_BRIDGE_IDEMPOTENCY_MAX", str(DEFAULT_IDEMPOTENCY_MAX_ENTRIES)
+            )
+        )
+    except ValueError as exc:
+        sys.stderr.write(f"error: invalid numeric bridge configuration: {exc}\n")
+        raise SystemExit(1) from exc
     token = os.environ.get("SYNTIQ_BRIDGE_TOKEN", "")
 
     if not token:
@@ -341,7 +506,14 @@ def main() -> None:
         )
         raise SystemExit(1)
 
-    server = create_bridge_server(host, port, token=token, lock_timeout=lock_timeout)
+    server = create_bridge_server(
+        host,
+        port,
+        token=token,
+        lock_timeout=lock_timeout,
+        idempotency_ttl=idempotency_ttl,
+        idempotency_max_entries=idempotency_max_entries,
+    )
     print(
         f"syntiq-mt5-bridge listening on {host}:{port} (token configured)",
         file=sys.stderr,
